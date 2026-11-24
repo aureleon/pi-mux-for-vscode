@@ -131,7 +131,8 @@ struct Session {
     failed: bool,
     held_work: bool,
     detached_work: bool,
-    journal_failed: bool,
+    journal_error: Option<String>,
+    acp_ready: bool,
     forgotten: bool,
     spare: bool,
 }
@@ -157,7 +158,8 @@ impl Session {
             failed: false,
             held_work: false,
             detached_work: false,
-            journal_failed: false,
+            journal_error: None,
+            acp_ready: false,
             forgotten: false,
             spare: false,
         }
@@ -216,7 +218,7 @@ impl Session {
         Some(self.list())
     }
     fn can_restore_context(&self) -> bool {
-        !self.journal_failed
+        self.journal_error.is_none()
             && self.checkpoint["agentSessionId"].is_string()
             && self.acp_backend["fingerprint"].is_string()
             && self.checkpoint["acpBackend"]["fingerprint"] == self.acp_backend["fingerprint"]
@@ -231,7 +233,7 @@ impl Session {
     }
     fn restart_owner(&self) -> Result<(&Child, &Controller, &Tx)> {
         let child = self.child.as_ref().context("agent exited")?;
-        if self.forgotten || self.failed || self.journal_failed || child.kill.is_none() {
+        if self.forgotten || self.failed || self.journal_error.is_some() || child.kill.is_none() {
             bail!("{}: agent is stopping or failed", self.key);
         }
         if self.active() || self.pi.as_ref().is_some_and(PiSession::has_restart_work) {
@@ -285,7 +287,8 @@ impl Session {
         vec![
             json!({"type":"acpTitle","title":self.title,"busy":false}),
             json!({"type":"init","cwd":self.cwd,"messages":messages,"state":{"sessionName":self.title,"isStreaming":false}}),
-            json!({"type":"acpStatus","ready":false,"error":if self.journal_failed {"Could not save this chat. Check the journal directory."} else {"Agent is stopped. Reopen the saved chat to continue."},"recoverable":!self.journal_failed,
+            json!({"type":"acpStatus","ready":false,"error":if self.journal_error.is_some() {"Could not save this chat. Check the Pi output for details before restarting the daemon."} else {"Reopen the saved chat to continue."},
+                "details":self.journal_error,"recoverable":self.journal_error.is_none(),
                 "canRestoreContext":self.can_restore_context()}),
         ]
     }
@@ -336,7 +339,7 @@ impl Server {
         if self.shutdown || self.restart.is_some() {
             bail!("{RESTART_IN_PROGRESS}");
         }
-        if self.sessions.values().any(|session| session.journal_failed) {
+        if self.sessions.values().any(|session| session.journal_error.is_some()) {
             bail!("An ACP chat could not be saved. Fix the journal before restarting.");
         }
         // Reserve space for both notices before freezing any owner. An abort must
@@ -717,12 +720,15 @@ fn spawn_child(
                 s.operation = false;
                 s.held_work = false;
                 s.permissions.clear();
-                if !s.journal_failed {
+                if s.journal_error.is_none() {
                     for mut msg in s.archived() {
                         if msg["type"] == "acpStatus" {
                             if let Some(failure) = &failure {
                                 msg["error"] = json!(failure.to_string());
+                            } else if !s.acp_ready {
+                                msg["error"] = json!("The agent stopped before it was ready.");
                             }
+                            msg["startupFailed"] = json!(!s.acp_ready);
                         }
                         s.publish(msg, false);
                     }
@@ -836,7 +842,7 @@ fn on_output(shared: &Shared, key: &str, generation: u64, m: Value) {
             let saved = s.acp_checkpoint(&m);
             if let Err(err) = journal.save(key, &saved) {
                 eprintln!("pimuxd: checkpoint failed for {key}: {err}");
-                s.journal_failed = true;
+                s.journal_error = Some(format!("Could not save ACP checkpoint {key}: {err:#}"));
                 if let Some(c) = &mut s.child {
                     c.stop();
                 }
@@ -857,7 +863,10 @@ fn on_output(shared: &Shared, key: &str, generation: u64, m: Value) {
             s.title = string(&m, "title").to_owned();
             s.busy = m["busy"] == true;
         }
-        "acpStatus" => s.failed = m["error"].is_string(),
+        "acpStatus" => {
+            s.acp_ready |= m["ready"] == true;
+            s.failed = m["error"].is_string();
+        }
         "acpOperation" => s.operation = !string(&m, "message").is_empty(),
         "permission" => { /* ready can replay the same request */ }
         _ => {}
@@ -1181,7 +1190,13 @@ async fn connection(shared: Shared, sock: UnixStream, id: u64) -> Result<()> {
             let msg = if matches!(kind, "open" | "pi_attach") {
                 json!({"type":"daemon_exit","error":e.to_string()})
             } else if kind.starts_with("acp_") {
-                json!({"type":"acp_attachError","message":e.to_string()})
+                let missing_agent = kind == "acp_open"
+                    && e.downcast_ref::<io::Error>().is_some_and(|err| err.kind() == io::ErrorKind::NotFound);
+                if missing_agent {
+                    json!({"type":"acp_attachError","message":"Install the agent or set the command in its ACP profile to the full path to the executable.","details":format!("{e:#}")})
+                } else {
+                    json!({"type":"acp_attachError","message":e.to_string()})
+                }
             } else {
                 json!({"error":e.to_string()})
             };
@@ -1304,7 +1319,7 @@ fn input(shared: &Shared, key: &str, id: u64, m: &Value) -> bool {
             s.held_work = m["keep"] == true;
             return false;
         }
-        "acp_relaunch" if s.pi.is_none() && s.child.is_none() && !s.journal_failed => {
+        "acp_relaunch" if s.pi.is_none() && s.child.is_none() && s.journal_error.is_none() => {
             let mut op = m.clone();
             op["cwd"] = json!(s.cwd);
             let backend = acp_backend(&op);
@@ -1322,6 +1337,7 @@ fn input(shared: &Shared, key: &str, id: u64, m: &Value) -> bool {
                 Ok(c) => {
                     s.child = Some(c);
                     s.failed = false;
+                    s.acp_ready = false;
                     s.acp_backend = backend;
                     s.publish(
                         json!({"type":"acpBackend","acpBackend":s.acp_backend}),
@@ -1348,7 +1364,11 @@ fn input(shared: &Shared, key: &str, id: u64, m: &Value) -> bool {
     };
     for record in records {
         if !s.send(record) {
-            s.publish(json!({"type":"error","message":"Agent input is unavailable or its queue is full."}),true);
+            if s.pi.is_none() && kind == "prompt" {
+                acp::reject_prompt(m, "The agent could not accept the message. Try again.", &mut |item| s.publish(item, true));
+            } else {
+                s.publish(json!({"type":"error","message":"The agent could not accept the request. Try again."}), true);
+            }
             break;
         }
         if let Some(pi) = &mut s.pi {

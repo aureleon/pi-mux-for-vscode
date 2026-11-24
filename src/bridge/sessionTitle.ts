@@ -101,7 +101,7 @@ function promptsOf(ctx: Context): string {
 /** Ask the model for a title. `replace`: also when the session has a name (the user asked for a new title). */
 async function title(pi: PiApi, ctx: Context, prompt: string, replace = false): Promise<string | undefined> {
   const model = pickModel(ctx);
-  if (!model) throw new Error("no model for the title");
+  if (!model) return undefined;
   const file = ctx.sessionManager.getSessionFile();
   const response = await ctx.modelRegistry.complete(
     model,
@@ -129,11 +129,12 @@ export function sessionTitle(pi: PiApi) {
     handler: async (_args, ctx) => {
       try {
         const prompts = promptsOf(ctx);
-        if (!prompts) throw new Error("the session has no prompt yet");
+        if (!prompts) return ctx.ui.notify("Send a text message before generating a title.", "error");
+        if (!pickModel(ctx)) return ctx.ui.notify("Select a model, then try generating a title again.", "error");
         const name = await title(pi, ctx, `The requests of the session so far, in order:\n${prompts}`, true);
-        if (!name) throw new Error("the model gave no title");
+        if (!name) ctx.ui.notify("No new title was applied. Try again or choose Rename Session…", "error");
       } catch (err) {
-        ctx.ui.notify(`Could not write a session title: ${err instanceof Error ? err.message : String(err)}`, "error");
+        ctx.ui.notify(`Could not generate a title: ${err instanceof Error ? err.message : String(err)}`, "error");
       }
     },
   });

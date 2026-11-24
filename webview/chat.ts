@@ -1230,14 +1230,14 @@ export function mountChat(frame: HTMLElement, vscode: ChatApi, opts: MountOption
         updateStats();
         updatePlaceholder();
         if (e.result) renderNote(`Context compacted: ${fmtTokens(e.result.tokensBefore)} → ~${fmtTokens(e.result.estimatedTokensAfter ?? 0)} tokens`, "muted");
-        else if (e.errorMessage) renderNote(`Compaction failed: ${e.errorMessage}`, "error");
+        else if (e.errorMessage) renderNote(`Could not compact the context: ${e.errorMessage}`, "error");
         else if (e.aborted) renderNote("Compaction aborted", "muted");
         break;
       case "auto_retry_start":
         renderNote(`Retrying (${e.attempt}/${e.maxAttempts}) in ${Math.round(e.delayMs / 1000)}s — ${e.errorMessage}`, "muted");
         break;
       case "auto_retry_end":
-        if (!e.success) renderNote(`Retry failed: ${e.finalError ?? ""}`, "error");
+        if (!e.success) renderNote(e.finalError ? `Automatic retry failed: ${e.finalError}` : "Automatic retry failed.", "error");
         break;
       case "session_info_changed":
         state.sessionName = e.name;
@@ -2815,7 +2815,7 @@ export function mountChat(frame: HTMLElement, vscode: ChatApi, opts: MountOption
 
       this.list.innerHTML = "";
       if (!this.flat.length) {
-        this.list.innerHTML = `<div class="mp-empty">${ACP ? (q ? `No options match “${escapeHtml(q)}”` : "No options to select") : `No models match “${escapeHtml(q)}”`}</div>`;
+        this.list.innerHTML = `<div class="mp-empty">${ACP ? (q ? `No options match “${escapeHtml(q)}”` : "No options to select") : (!this.models.length ? "No models are available. Check your model provider settings and credentials." : q ? `No models match “${escapeHtml(q)}”` : "No models to select")}</div>`;
         return;
       }
       let idx = 0;
@@ -3549,7 +3549,7 @@ export function mountChat(frame: HTMLElement, vscode: ChatApi, opts: MountOption
         setLoading(false);
         frame.classList.add("in-terminal");
         showBanner(
-          `<b>This session is open in the terminal</b>${m.title ? ` (${escapeHtml(m.title)})` : ""}.<div class="dim">The chat is paused so both don't write to the same session. Close the terminal or reattach to continue here; everything done in the TUI will show up.</div>`,
+          `<b>This session is open in the terminal</b>${m.title ? ` (${escapeHtml(m.title)})` : ""}.<div class="dim">Chat is paused here. Close the terminal or choose <b>Reattach Here</b> to continue in VS Code.</div>`,
           [
             { label: "Show Terminal", fn: () => post({ type: "showTerminal" }) },
             { label: "Reattach Here", fn: () => post({ type: "reattach" }) },
@@ -3638,19 +3638,21 @@ export function mountChat(frame: HTMLElement, vscode: ChatApi, opts: MountOption
         if (m.error) {
           setRunning(false);
           setLoading(false);
-          showBanner(`<b>ACP agent stopped</b><pre>${escapeHtml(m.error)}</pre>`, [
+          const heading = m.startupFailed ? "Could not start the ACP agent" : "ACP agent stopped";
+          showBanner(`<b>${heading}</b><div>${escapeHtml(m.error)}</div>`, [
             { label: m.recoverable ? "Reopen Saved Chat" : "Restart", fn: () => post({ type: "restart" }) },
           ]);
         }
         break;
-      case "exited":
+      case "exited": {
         setRunning(false);
         setLoading(false);
         showBanner(
-          `<b>Pi process exited</b> (code ${m.code ?? m.signal ?? "?"}).${m.hint ? `<div>${escapeHtml(m.hint)}</div>` : ""}${m.stderr ? `<pre>${escapeHtml(m.stderr)}</pre>` : ""}`,
+          `<b>${m.startupFailed ? "Could not start Pi" : "Pi stopped"}</b>${m.signal ? ` (signal ${escapeHtml(m.signal)})` : typeof m.code === "number" ? ` (exit code ${m.code})` : ""}.${m.hint ? `<div>${escapeHtml(m.hint)}</div>` : ""}${m.stderr ? `<pre>${escapeHtml(m.stderr)}</pre>` : ""}`,
           [{ label: "Restart", fn: () => post({ type: "restart" }) }],
         );
         break;
+      }
       case "error":
         frame.classList.remove("switching");
         if (ACP && acpSending) {
@@ -3666,8 +3668,12 @@ export function mountChat(frame: HTMLElement, vscode: ChatApi, opts: MountOption
         insertText(m.text, m.replace);
         break;
       case "restoreQueue":
-        if (m.text) insertText(m.text, !input.value.trim());
-        for (const image of m.images ?? []) attachments.push({ kind: "image", image, name: "image" });
+        if (m.text) insertText(ACP && input.value ? `${m.text}\n\n${input.value}` : m.text, ACP || !input.value.trim());
+        for (const image of m.images ?? []) {
+          if (image?.type === "image" && typeof image.mimeType === "string" && typeof image.data === "string") {
+            attachments.push({ kind: "image", image, name: "image" });
+          }
+        }
         if (m.images?.length) renderAttachments();
         break;
       case "models":

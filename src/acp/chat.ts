@@ -8,7 +8,7 @@ import { getShellEnv } from "../shellEnv";
 import { acpFingerprint, acpProfiles, defaultAcpProfile, pickAcpProfile, pickDefaultBackend, type AcpBackend, type AcpProfile } from "./config";
 import type { DaemonAcpAttached } from "../daemon/protocol";
 import { AcpSession } from "./session";
-import { MAX_IMAGE_BYTES, MAX_IMAGE_TOTAL, type AcpComposer, type AcpInput, type AcpOutput, type PermissionRequest } from "./sessionProtocol";
+import { acpImageError, MAX_IMAGES, type AcpComposer, type AcpInput, type AcpOutput, type PermissionRequest } from "./sessionProtocol";
 
 const imageMime: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
 
@@ -28,6 +28,8 @@ export class AcpChat implements vscode.Disposable {
   private oldDaemonPid?: number;
   private restoringDaemon = false;
   private connectionError?: string;
+  private agentReady = false;
+  private connectionStartupFailed = false;
   private recovery?: { canRestoreContext?: boolean };
   private title = "New session";
   private composer?: AcpComposer;
@@ -81,6 +83,10 @@ export class AcpChat implements vscode.Disposable {
     }
     if (this.local) this.local.receive(message);
     else if (this.attached && this.socket?.writable) this.socket.write(JSON.stringify(message) + "\n");
+    else if (message.type === "prompt") {
+      this.post({ type: "restoreQueue", text: message.text, images: message.images });
+      this.post({ type: "error", message: "Message not sent. The agent is not connected." });
+    }
   }
 
   private async onMessage(m: any) {
@@ -89,7 +95,7 @@ export class AcpChat implements vscode.Disposable {
         this.sendProfile();
         this.sendProfiles();
         if (this.local || this.attached) this.send({ type: "ready" });
-        else if (this.connectionError) this.post({ type: "acpStatus", ready: false, error: this.connectionError });
+        else if (this.connectionError) this.post({ type: "acpStatus", ready: false, error: this.connectionError, startupFailed: this.connectionStartupFailed });
         else await this.start();
         break;
       case "pickBackend":
@@ -200,16 +206,25 @@ export class AcpChat implements vscode.Disposable {
     if (!this.composer?.images) return;
     const uris = await vscode.window.showOpenDialog({ canSelectMany: true, openLabel: "Attach Images", filters: { Images: Object.keys(imageMime) } });
     let total = 0;
-    for (const uri of uris?.slice(0, 16) ?? []) {
+    if (uris && uris.length > MAX_IMAGES) {
+      void vscode.window.showWarningMessage("Attach no more than 16 images per message.");
+      return;
+    }
+    for (const uri of uris ?? []) {
       if (this.disposed || !this.composer?.images) return;
       const mimeType = imageMime[uri.path.split(".").at(-1)?.toLowerCase() ?? ""];
       const stat = await vscode.workspace.fs.stat(uri);
-      if (!mimeType || stat.size > MAX_IMAGE_BYTES || total + stat.size > MAX_IMAGE_TOTAL) {
-        void vscode.window.showWarningMessage("ACP supports PNG, JPEG, GIF, and WebP images up to 8 MiB each and 16 MiB per prompt.");
+      const reason = acpImageError(mimeType, stat.size, total);
+      if (!mimeType || reason) {
+        void vscode.window.showWarningMessage(reason ?? "Use a PNG, JPEG, GIF, or WebP image.");
         continue;
       }
       const bytes = await vscode.workspace.fs.readFile(uri);
-      if (bytes.length > MAX_IMAGE_BYTES || total + bytes.length > MAX_IMAGE_TOTAL) continue;
+      const readError = acpImageError(mimeType, bytes.length, total);
+      if (readError) {
+        void vscode.window.showWarningMessage(readError);
+        continue;
+      }
       total += bytes.length;
       this.post({ type: "addImage", image: { type: "image", mimeType, data: Buffer.from(bytes).toString("base64") }, name: uri.path.split("/").at(-1) });
     }
@@ -249,6 +264,7 @@ export class AcpChat implements vscode.Disposable {
   private async start(afterRestart = false) {
     if (this.connecting || this.local || this.socket || this.disposed || (this.restoringDaemon && !afterRestart)) return;
     this.connecting = true;
+    this.agentReady = false;
     this.connectionError = undefined;
     this.post({ type: "starting" });
     this.post({ type: "acpStatus", ready: false });
@@ -269,6 +285,8 @@ export class AcpChat implements vscode.Disposable {
         await this.local.start(launch.command, launch.args, launch.env);
       }
     } catch (e) {
+      const details = (e as { daemonDetails?: string } | undefined)?.daemonDetails;
+      if (details) this.output.appendLine(`[pi] ${details}`);
       this.fail(String((e as Error)?.message ?? e));
     } finally {
       this.connecting = false;
@@ -295,7 +313,7 @@ export class AcpChat implements vscode.Disposable {
       else if (!this.connectionError) this.fail("Disconnected from the ACP session daemon. Use Restart to reconnect.");
     });
     sock.on("data", lineSplitter((line) => {
-      let m: AcpOutput | DaemonAcpAttached | DaemonRestartNotice | { type: "acp_attachError"; message: string } | { type: "daemon_reveal" };
+      let m: AcpOutput | DaemonAcpAttached | DaemonRestartNotice | { type: "acp_attachError"; message: string; details?: string } | { type: "daemon_reveal" };
       try { m = JSON.parse(line); } catch { return; }
       if (this.disposed) return;
       if (m.type === "acp_attached") {
@@ -305,6 +323,7 @@ export class AcpChat implements vscode.Disposable {
         this.backend = m.acpBackend ?? this.backend;
         this.sendProfile();
       } else if (m.type === "acp_attachError") {
+        if (m.details) this.output.appendLine(`[acp] ${m.details}`);
         this.fail(m.message);
         sock.destroy();
       } else if (m.type === "daemon_reveal") {
@@ -341,16 +360,19 @@ export class AcpChat implements vscode.Disposable {
     if (this.disposed) return;
     this.dismissPermissions();
     this.connectionError = message;
+    this.connectionStartupFailed = !this.agentReady;
     this.hasWork = false;
     this.setTitle(this.title, false, this.daemonKey);
     this.output.appendLine(`[acp] ${message}`);
-    this.post({ type: "acpStatus", ready: false, error: message });
+    this.post({ type: "acpStatus", ready: false, error: message, startupFailed: this.connectionStartupFailed });
   }
 
   private receive(m: AcpOutput) {
     if (this.disposed) return;
     switch (m.type) {
       case "acpStatus":
+        if (m.ready) this.agentReady = true;
+        if (m.details) this.output.appendLine(`[acp] ${m.details}`);
         this.recovery = m.recoverable ? m : undefined;
         if (!m.ready && m.error) this.dismissPermissions();
         this.post(m);

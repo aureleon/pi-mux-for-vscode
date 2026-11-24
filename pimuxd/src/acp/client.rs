@@ -1,4 +1,4 @@
-use super::session::Session;
+use super::session::{validate_images, Session};
 use crate::{
     agent::{ChildInput, Launch},
     jsonl::record,
@@ -21,8 +21,6 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PERMISSIONS: usize = 32;
 const MAX_TITLE_HELPERS: usize = 4;
 static TITLE_HELPERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_TITLE_HELPERS);
-
-const MAX_IMAGE: usize = 8 * 1024 * 1024;
 
 fn text<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default()
@@ -211,6 +209,9 @@ impl Client {
             return vec![];
         }
         let Some(id) = self.session_id.clone() else {
+            if m["type"] == "prompt" {
+                reject_prompt(m, "The agent is not ready.", emit);
+            }
             return vec![];
         };
         let busy = self.state.is_busy()
@@ -232,12 +233,12 @@ impl Client {
             }
             "prompt" if !busy => {
                 let prompt_text = text(m, "text");
-                let Some(images) = images(
-                    &m["images"],
-                    self.init["agentCapabilities"]["promptCapabilities"]["image"] == true,
-                ) else {
-                    emit(error("These images cannot be sent. Check agent support and the 8 MiB per image and 16 MiB total limits."));
-                    return vec![];
+                let images = match images(&m["images"], self.init["agentCapabilities"]["promptCapabilities"]["image"] == true) {
+                    Ok(images) => images,
+                    Err(reason) => {
+                        reject_prompt(m, reason, emit);
+                        return vec![];
+                    }
                 };
                 if prompt_text.trim() == "/compact" && images.is_empty() {
                     return self.compact(&id, emit);
@@ -268,7 +269,7 @@ impl Client {
                     None,
                 )];
             }
-            "prompt" => emit(error("Wait for the ACP agent to finish, then try again.")),
+            "prompt" => reject_prompt(m, "Wait for the agent to finish.", emit),
             "acpSetConfig" if !busy => {
                 let config = text(m, "id");
                 let value = text(m, "value");
@@ -459,7 +460,7 @@ impl Client {
                 if kind == Request::Compact {
                     let success = failure.is_none() && res["success"] != false;
                     if !success && failure.is_none() {
-                        emit(error("The agent could not compact the session."));
+                        emit(error("Could not compact the context."));
                     }
                     self.state
                         .finish_compaction(success)
@@ -482,46 +483,18 @@ fn permission_result(id: &Value, option: Option<&str>) -> Value {
     json!({"jsonrpc":"2.0","id":id,"result":{"outcome":outcome}})
 }
 
-fn images(input: &Value, allowed: bool) -> Option<&[Value]> {
+pub(crate) fn reject_prompt(m: &Value, reason: &str, emit: &mut impl FnMut(Value)) {
+    emit(json!({"type":"restoreQueue","text":m["text"],"images":m["images"]}));
+    emit(error(format!("Message not sent. {reason}")));
+}
+
+fn images(input: &Value, allowed: bool) -> std::result::Result<&[Value], &'static str> {
     if input.is_null() {
-        return Some(&[]);
+        return Ok(&[]);
     }
-    let images = input.as_array()?;
-    if images.is_empty() {
-        return Some(images);
-    }
-    if !allowed || images.len() > 16 {
-        return None;
-    }
-    let mut total = 0;
-    for image in images {
-        let data = text(image, "data").as_bytes();
-        let raw = data
-            .strip_suffix(b"==")
-            .or_else(|| data.strip_suffix(b"="))
-            .unwrap_or(data);
-        if image["type"] != "image"
-            || !matches!(
-                text(image, "mimeType"),
-                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-            )
-            || raw.is_empty()
-            || data.len() > MAX_IMAGE.div_ceil(3) * 4
-            || raw.len() % 4 == 1
-            || !raw
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
-            || (data.len() != raw.len() && data.len() % 4 != 0)
-        {
-            return None;
-        }
-        let bytes = raw.len() * 3 / 4;
-        total += bytes;
-        if bytes > MAX_IMAGE || total > 2 * MAX_IMAGE {
-            return None;
-        }
-    }
-    Some(images)
+    let images = input.as_array().ok_or("Remove the invalid image and attach it again.")?;
+    validate_images(images, allowed)?;
+    Ok(images)
 }
 
 async fn send(stdin: &mut ChildStdin, records: Vec<Value>) -> Result<()> {
@@ -589,7 +562,7 @@ pub(crate) async fn run(
                 Some(ChildInput::Record(m)) if m["type"] == "acpTitleRequest" => {
                     if c.session_id.is_some() && title_task.is_none() {
                         let seed = c.state.title_seed();
-                        if seed.is_empty() { emit(error("Send a text prompt before generating a title.")); }
+                        if seed.is_empty() { emit(error("Send a text message before generating a title.")); }
                         else if let Ok(permit) = TITLE_HELPERS.try_acquire() {
                             let launch = launch.clone();
                             let (tx, rx) = oneshot::channel();
@@ -620,9 +593,9 @@ pub(crate) async fn run(
             } => {
                 title_task = None;
                 match result {
-                    (version, Ok(title)) if version == c.state.title_version() => c.state.rename(&title).into_iter().for_each(&mut emit),
+                    (version, Ok(title)) if !title.is_empty() && version == c.state.title_version() => c.state.rename(&title).into_iter().for_each(&mut emit),
                     (_, Err(err)) => emit(error(format!("Could not generate a title: {err}"))),
-                    _ => {},
+                    _ => emit(error("No new title was applied. Try again or choose Rename Session…")),
                 }
                 c.state.set_title_pending(false).into_iter().for_each(&mut emit);
                 vec![]
@@ -746,7 +719,7 @@ async fn title(launch: Launch, seed: String) -> Result<String> {
                             c.is_whitespace() || matches!(c, '#' | '*' | '\'' | '"' | '`')
                         });
                     if title.is_empty() {
-                        bail!("The ACP agent returned no title");
+                        return Ok(String::new());
                     }
                     return Ok(title.chars().take(100).collect());
                 }
@@ -768,13 +741,25 @@ mod tests {
             &json!([{"type":"image","mimeType":"image/png","data":"YQ=="}]),
             true
         )
-        .is_some());
+        .is_ok());
         for data in ["!@#$", "a", "aaaa==", "aa=b", ""] {
             assert!(images(
                 &json!([{"type":"image","mimeType":"image/png","data":data}]),
                 true
             )
-            .is_none());
+            .is_err());
         }
+    }
+
+    #[test]
+    fn rejected_prompt_returns_draft_and_reason() {
+        let input = json!({"text":"draft","images":[{"type":"image","mimeType":"image/png","data":"YQ=="}]});
+        assert_eq!(images(&input["images"], false).unwrap_err(), "This agent does not accept images.");
+        let mut output = Vec::new();
+        reject_prompt(&input, "The agent is not ready.", &mut |m| output.push(m));
+        assert_eq!(output[0]["type"], "restoreQueue");
+        assert_eq!(output[0]["text"], input["text"]);
+        assert_eq!(output[0]["images"], input["images"]);
+        assert_eq!(output[1]["message"], "Message not sent. The agent is not ready.");
     }
 }

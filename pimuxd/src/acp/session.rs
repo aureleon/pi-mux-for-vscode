@@ -147,32 +147,51 @@ fn bounded<'a>(
     tail
 }
 
-fn image_size(image: &Value) -> Option<usize> {
-    if image["type"] != "image"
-        || !matches!(
-            image["mimeType"].as_str()?,
-            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-        )
-    {
-        return None;
+fn image_size(image: &Value) -> std::result::Result<usize, &'static str> {
+    const INVALID: &str = "Remove the invalid image and attach it again.";
+    const TOO_LARGE: &str = "Use an image no larger than 8 MiB.";
+    if image["type"] != "image" {
+        return Err(INVALID);
     }
-    let data = image["data"].as_str()?.as_bytes();
+    if !matches!(image["mimeType"].as_str(), Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")) {
+        return Err("Use a PNG, JPEG, GIF, or WebP image.");
+    }
+    let data = image["data"].as_str().ok_or(INVALID)?.as_bytes();
     let unpadded = data
         .strip_suffix(b"==")
         .or_else(|| data.strip_suffix(b"="))
         .unwrap_or(data);
-    if data.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4
-        || unpadded.is_empty()
+    if data.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
+        return Err(TOO_LARGE);
+    }
+    if unpadded.is_empty()
         || unpadded.len() % 4 == 1
         || (data.len() != unpadded.len() && data.len() % 4 != 0)
         || !unpadded
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'+' | b'/'))
     {
-        return None;
+        return Err(INVALID);
     }
     let size = unpadded.len() * 3 / 4;
-    (size <= MAX_IMAGE_BYTES).then_some(size)
+    (size <= MAX_IMAGE_BYTES).then_some(size).ok_or(TOO_LARGE)
+}
+
+pub(super) fn validate_images(images: &[Value], allowed: bool) -> std::result::Result<(), &'static str> {
+    if !images.is_empty() && !allowed {
+        return Err("This agent does not accept images.");
+    }
+    if images.len() > 16 {
+        return Err("Attach no more than 16 images per message.");
+    }
+    let mut total = 0;
+    for image in images {
+        total += image_size(image)?;
+        if total > MAX_IMAGE_TOTAL {
+            return Err("Keep all images in one message at or below 16 MiB.");
+        }
+    }
+    Ok(())
 }
 
 fn choice_kind(value: &Value) -> Option<&'static str> {
@@ -475,22 +494,19 @@ impl Session {
     }
 
     pub(super) fn start_turn(&mut self, text: &str, images: &[Value]) -> Vec<Value> {
-        if !self.can_operate() {
+        let check = if !self.ready {
+            Err("The agent is not ready.")
+        } else if !self.can_operate() {
+            Err("Wait for the agent to finish.")
+        } else {
+            validate_images(images, self.images)
+        };
+        if let Err(reason) = check {
             return vec![
-                error("Wait for the ACP agent to finish, then try again."),
+                json!({"type":"restoreQueue","text":text,"images":images}),
+                error(&format!("Message not sent. {reason}")),
                 self.composer(),
             ];
-        }
-        let valid = images.is_empty()
-            || (self.images
-                && images.len() <= 16
-                && images
-                    .iter()
-                    .map(image_size)
-                    .sum::<Option<usize>>()
-                    .is_some_and(|n| n <= MAX_IMAGE_TOTAL));
-        if !valid {
-            return vec![error("These images cannot be sent. Check agent support and the 8 MiB per image and 16 MiB total limits."), self.composer()];
         }
         if text.trim().is_empty() && images.is_empty() {
             return Vec::new();
@@ -858,8 +874,8 @@ impl Session {
         } else if status == "failed" {
             let detail = message.as_str().filter(|m| !m.is_empty());
             output.push(error(&detail.map_or_else(
-                || "Compaction failed.".into(),
-                |m| format!("Compaction failed: {}", prefix(m, 1024)),
+                || "Could not compact the context.".into(),
+                |m| format!("Could not compact the context: {}", prefix(m, 1024)),
             )));
         }
         output.extend([self.operation(), self.composer()]);

@@ -33,6 +33,7 @@ export class PiProcess extends EventEmitter {
   private oldDaemonPid?: number;
   private canMarkSpare = false;
   stderrTail = "";
+  receivedRpc = false;
 
   constructor(
     private readonly command: string,
@@ -94,6 +95,7 @@ export class PiProcess extends EventEmitter {
           return;
         }
         this.emit("stderr", `[pi] ${err.message ?? err}; pi starts without the daemon\n`);
+        if (err.daemonDetails) this.emit("stderr", `[pi] ${err.daemonDetails}\n`);
         this.alive = false;
         this.daemon = undefined;
         this.startLocal();
@@ -143,6 +145,8 @@ export class PiProcess extends EventEmitter {
       this.emit("stderr", `[non-JSON stdout] ${line}\n`);
       return;
     }
+    if (this.daemon && typeof rec.type === "string" && rec.type.startsWith("daemon_")) return this.handleDaemonRecord(rec);
+    this.receivedRpc = true;
     if (rec.type === "response" && typeof rec.id === "string" && this.pending.has(rec.id)) {
       const p = this.pending.get(rec.id)!;
       this.pending.delete(rec.id);
@@ -150,7 +154,6 @@ export class PiProcess extends EventEmitter {
       else p.reject(new Error(rec.error || `${rec.command} failed`));
       return;
     }
-    if (this.daemon && typeof rec.type === "string" && rec.type.startsWith("daemon_")) return this.handleDaemonRecord(rec);
     this.emit("event", rec);
   }
 

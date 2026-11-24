@@ -53,24 +53,39 @@ export function isCompatible(list: DaemonList): boolean {
   return Number.isInteger(list.protocol) && list.protocol >= LEGACY_PROTOCOL && list.protocol <= PROTOCOL;
 }
 
+export function daemonCompatibilityMessage(list: DaemonList): string {
+  if (list.protocol > PROTOCOL) return "This PiMux window is older than the running daemon. Reload VS Code to use the installed update.";
+  if (list.protocol < LEGACY_PROTOCOL) return "The running daemon is too old for this version of PiMux. Update the daemon after its sessions finish.";
+  return "Could not verify the running session daemon.";
+}
+
+export function daemonProtocolDetails(list: DaemonList): string {
+  return `Daemon protocol: ${list.protocol}. Supported protocols: ${LEGACY_PROTOCOL}–${PROTOCOL}.`;
+}
+
 let starting: Promise<void> | undefined;
 
 async function startDaemon(executable: string) {
   let error: Error | undefined;
   const legacy = path.basename(executable) === "pi-daemon.js";
   const child = spawn(legacy ? process.execPath : executable, legacy ? [executable] : ["serve"], {
-    detached: true, stdio: "ignore", cwd: os.homedir(), windowsHide: true,
+    detached: true, stdio: ["ignore", "ignore", "pipe"], cwd: os.homedir(), windowsHide: true,
     env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
   });
+  let stderr = "";
+  child.stderr?.setEncoding("utf8").on("data", (text: string) => { stderr = (stderr + text).slice(-4000); });
+  (child.stderr as (typeof child.stderr & { unref?(): void }))?.unref?.();
   child.on("error", (e) => { error = e; });
   child.unref();
   for (let i = 0; i < 50; i++) {
     await new Promise((r) => setTimeout(r, 100));
     if (await daemonList()) return;
-    if (error) throw new Error(`Could not start pimuxd: ${error.message}. Install pimuxd or set pi.daemonPath.`);
-    if (child.exitCode !== null) break;
+    if (error || child.exitCode !== null) break;
   }
-  throw new Error("pimuxd did not start. Run pimuxd serve to see the error.");
+  const detail = error?.message ?? (child.exitCode === null ? "No response before startup timed out." : `Exited with code ${child.exitCode}.`);
+  throw Object.assign(new Error("Could not start the session daemon. Check the Pi output for details."), {
+    daemonDetails: [`Command: ${executable}`, detail, stderr.trim()].filter(Boolean).join("\n"),
+  });
 }
 
 /** The native daemon saves stopped ACP chats. The Node.js daemon keeps them in memory. */
@@ -81,12 +96,15 @@ export function canRestartDaemon(list: DaemonList): boolean {
 }
 
 /** Restart only the daemon the user saw. Shutdown without force rejects live sessions. */
-export async function restartDaemon(expected: DaemonList, executable: string): Promise<boolean> {
+export async function restartDaemon(expected: DaemonList, executable: string, log: (line: string) => void): Promise<boolean> {
   const mode = path.basename(executable) === "pi-daemon.js" ? constants.R_OK : constants.X_OK;
   const candidates = path.basename(executable) === executable
     ? (process.env.PATH ?? "").split(path.delimiter).map((dir) => path.join(dir, executable)) : [executable];
   const available = await Promise.all(candidates.map((file) => access(file, mode).then(() => true, () => false)));
-  if (!available.some(Boolean)) throw new Error(`Could not run ${executable}. Check the bundled daemon or pi.daemonPath.`);
+  if (!available.some(Boolean)) {
+    log(`[pi] Daemon executable unavailable: ${executable}`);
+    throw new Error("Could not run the session daemon. Check pi.daemonPath or reinstall PiMux.");
+  }
   const current = await daemonList();
   if (!current || current.pid !== expected.pid || current.protocol !== expected.protocol || !canRestartDaemon(current)) return false;
   if (current.canRestartIdle && path.basename(executable) === "pi-daemon.js") {
@@ -95,7 +113,10 @@ export async function restartDaemon(expected: DaemonList, executable: string): P
   const op: DaemonOp = current.canRestartIdle ? { op: "restart_idle", pid: current.pid } : { op: "shutdown" };
   const result = await daemonCall<{ ok?: boolean; error?: string }>(op);
   if (!result?.ok) {
-    if (current.canRestartIdle && result?.error) throw new Error(result.error);
+    if (current.canRestartIdle && result?.error) {
+      log(`[pi] Restart refused: ${result.error}`);
+      throw new Error(restartBlockerMessage(result.error, current));
+    }
     return false;
   }
   for (let i = 0; i < 100; i++) {
@@ -113,6 +134,21 @@ export async function restartDaemon(expected: DaemonList, executable: string): P
     await delay(100);
   }
   throw new Error("The daemon did not stop.");
+}
+
+function restartBlockerMessage(detail: string, list: DaemonList): string {
+  const session = list.sessions.find((s) => detail.startsWith(`${s.key}: `));
+  const chat = session?.name || (session?.file && path.basename(session.file, ".jsonl"));
+  const subject = chat ? `“${chat}”` : "a chat";
+  if (detail.includes("does not support idle restart")) return `The window with ${subject} does not support safe restart. Update or reload that window, then try again.`;
+  if (session?.waiting) return `Answer the pending request in ${subject}, then try again.`;
+  if (session?.busy) return `Wait for ${subject} to finish, then try again.`;
+  if (/could not save|could not be saved/i.test(detail)) return "Could not save an ACP chat. Check the Pi output for details before trying again.";
+  if (detail.includes("live agent is detached")) return `Reconnect ${subject} in Agent Sessions, then try again.`;
+  if (detail.includes("PID changed")) return "The daemon changed. Open Agent Sessions again.";
+  if (detail.includes("restart in progress")) return "The daemon is already restarting. Try again in a moment.";
+  if (detail.includes("Pi session file") || detail.includes("no saved session file")) return `Could not find a saved session file for ${subject}. Close the chat before retrying.`;
+  return "Could not confirm that all chats are idle. The daemon was not restarted. Try again.";
 }
 
 function pidExists(pid: number): boolean {
@@ -144,9 +180,12 @@ export async function connectDaemon(executable: string, startIfMissing = true, o
     const list = await daemonList();
     if (!list || sock.destroyed || !isCompatible(list)) {
       const message = list && !isCompatible(list)
-        ? `The running daemon speaks protocol ${list.protocol}, but this client supports protocols ${LEGACY_PROTOCOL}–${PROTOCOL}. Stop it explicitly after its sessions finish.`
+        ? daemonCompatibilityMessage(list)
         : "Could not verify the running session daemon.";
-      throw Object.assign(new Error(message), { code: "PI_DAEMON_IN_USE" });
+      throw Object.assign(new Error(message), {
+        code: "PI_DAEMON_IN_USE",
+        daemonDetails: list && !isCompatible(list) ? daemonProtocolDetails(list) : undefined,
+      });
     }
     onHello?.(list);
     return sock;

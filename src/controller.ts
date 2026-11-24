@@ -658,13 +658,13 @@ export class PiController implements vscode.Disposable {
     // With the session daemon, the process runs there and outlives this window (setting `pi.keepSessionsAlive`).
     const daemon = daemonOptions(this.context, !!attachKey || restoreAfterRestart);
     const pi = new PiProcess(command, args, this.cwd, env, daemon && { ...daemon, takeover }, attachKey, restoreAfterRestart, spare);
-    const s = this.wrap(pi, command);
+    const s = this.wrap(pi);
     pi.start();
     return s;
   }
 
   /** A Session for the process `pi`, with this chat's listeners. Also used for a process that another chat hands over. */
-  private wrap(pi: PiProcess, command = "pi"): Session {
+  private wrap(pi: PiProcess): Session {
     const controller = this;
     const s: Session = {
       pi, state: {}, tail: [], dialogs: new Map(), ui: new Map(), hookStatus: new Map(),
@@ -700,8 +700,9 @@ export class PiController implements vscode.Disposable {
         }
       });
     });
-    pi.on("exit", (code: number | null, signal: string | null, err?: Error & { code?: string; pid?: number }) => {
+    pi.on("exit", (code: number | null, signal: string | null, err?: Error & { code?: string; pid?: number; daemonDetails?: string }) => {
       this.output.appendLine(`[pi] exited code=${code} signal=${signal} ${err?.message ?? ""}`);
+      if (err?.daemonDetails) this.output.appendLine(`[pi] ${err.daemonDetails}`);
       const wasBusy = this.isBusy(s);
       s.state.isStreaming = false;
       for (const h of this.hooks(s)) h.onExit?.(s.handle);
@@ -734,9 +735,9 @@ export class PiController implements vscode.Disposable {
         return;
       }
       const hint = (err as any)?.code === "ENOENT"
-        ? `Could not find the \`${command}\` executable. Install pi or set "pi.path" in settings.`
+        ? "Install Pi or set pi.path to the Pi executable, then select Restart."
         : undefined;
-      this.post({ type: "exited", code, signal, hint, stderr: stripAnsi(pi.stderrTail).slice(-3000) });
+      this.post({ type: "exited", startupFailed: !pi.receivedRpc, code, signal, hint, stderr: stripAnsi(pi.stderrTail).slice(-3000) });
       this.updateStatus();
     });
     return s;
@@ -1019,7 +1020,8 @@ export class PiController implements vscode.Disposable {
     } catch (err: any) {
       this.output.appendLine(`[pi] init failed: ${err.message}`);
       // Ends the webview's loading state, which otherwise waits for the snapshot.
-      if (this.active === s) this.post({ type: "error", message: `Could not load the session: ${err.message}` });
+      if (this.active === s) this.post({ type: "error", message: err.code === "PI_DAEMON_IN_USE"
+        ? `Could not load the session. ${err.message}` : `Could not load the session: ${err.message}` });
     } finally {
       const queued = s.queue ?? [];
       s.queue = undefined;
@@ -1749,7 +1751,7 @@ export class PiController implements vscode.Disposable {
   }
 
   async prompt(text: string, images: any[] | undefined, mode?: "steer" | "followUp") {
-    if (this.terminal) throw new Error("This session is open in the terminal. Reattach to continue here.");
+    if (this.terminal) throw new Error("This session is open in the terminal. Choose Reattach Here to continue in VS Code.");
     const message: HeldMessage = { text, images, mode: mode ?? "steer" };
     if (this.restoringDaemon || this.pi?.preparingRestart) {
       this.restoreQueue([message]);
@@ -1966,8 +1968,9 @@ export class PiController implements vscode.Disposable {
       }
     } catch (err: any) {
       if (s === this.active) {
-        this.post({ type: "error", message: `Could not send the queued message: ${err.message ?? String(err)}` });
+        this.output.appendLine(`[pi] could not send queued messages: ${err.message ?? String(err)}`);
         this.restoreQueue(held.slice(i));
+        this.post({ type: "error", message: "Could not send a queued message. The unsent messages are back in the composer." });
       } else this.output.appendLine(`[pi] could not send messages queued during compaction: ${err.message ?? String(err)}`);
     } finally {
       s.queueBusy = false;
@@ -2128,7 +2131,7 @@ export class PiController implements vscode.Disposable {
   async runBuiltin(name: string, arg: string) {
     if (name === "new" && this.options.deferStart) return this.start(undefined, undefined, { fresh: true });
     // The TUI owns the session file while it is open in the terminal.
-    if (name === "name" && this.terminal) throw new Error("This session is open in the terminal. Rename it there, or reattach first.");
+    if (name === "name" && this.terminal) throw new Error("This session is open in the terminal. Rename it there or choose Reattach Here first.");
     if (!this.pi?.running && name !== "restart") await this.start();
     switch (name) {
       case "new": {
@@ -2326,7 +2329,7 @@ export class PiController implements vscode.Disposable {
     const file = path.resolve(id);
     for (const c of PiController.all) {
       const sessions = [c.active, ...c.background, ...c.warm].filter((x): x is Session => !!x?.state.sessionFile && path.resolve(x.state.sessionFile) === file);
-      if (c.terminal && sessions.includes(c.active!)) throw new Error("This session is open in the terminal. Rename it there, or reattach first.");
+      if (c.terminal && sessions.includes(c.active!)) throw new Error("This session is open in the terminal. Rename it there or choose Reattach Here first.");
       const live = sessions.find((x) => x.pi.running);
       if (live) {
         await live.pi.request({ type: "set_session_name", name });
@@ -2426,7 +2429,7 @@ export class PiController implements vscode.Disposable {
   }
 
   private assertNoTerminal() {
-    if (this.terminal) throw new Error("This session is open in the terminal. Reattach before switching sessions.");
+    if (this.terminal) throw new Error("This session is open in the terminal. Choose Reattach Here before switching sessions.");
   }
 
   /**

@@ -346,6 +346,11 @@ if (process.argv[2] === "pi") {
     observer.send({ type: "prompt", text: "Must not run" });
     controller.send({ type: "prompt", text: "Hold for approval" });
     await controller.until((m) => m.type === "permission");
+    const draft = { text: "Keep my draft", images: [{ type: "image", mimeType: "image/png", data: "YQ==" }] };
+    controller.send({ type: "prompt", ...draft });
+    assert.deepEqual(await controller.until((m) => m.type === "restoreQueue"), { type: "restoreQueue", ...draft });
+    assert.equal((await controller.until((m) => m.type === "error" && m.message.startsWith("Message not sent."))).message,
+      "Message not sent. Wait for the agent to finish.");
     assert.match((await call(restart())).error, /active, waiting, or unconfirmed work/);
     assert(!controller.messages.some(prepare));
     controller.sock.destroy();

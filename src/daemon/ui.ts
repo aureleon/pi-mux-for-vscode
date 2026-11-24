@@ -1,7 +1,8 @@
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { LEGACY_PROTOCOL, PREVIOUS_PROTOCOL, PROTOCOL, VERSION, type DaemonFinished, type DaemonList, type DaemonRevealResult, type DaemonSession, type DialogPolicy } from "./protocol";
-import { canRestartDaemon, daemonCall, daemonExecutable, daemonList, isCompatible, restartDaemon, type DaemonOptions } from "./client";
+import { canRestartDaemon, daemonCall, daemonCompatibilityMessage, daemonExecutable, daemonList, daemonProtocolDetails, isCompatible,
+  restartDaemon, type DaemonOptions } from "./client";
 
 /**
  * The one Pi item in the status bar. It shows the sessions that work in this window and the
@@ -192,7 +193,8 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
       const list = await daemonList(claim ? workspaceCwds() : undefined);
       if (list && !isCompatible(list) && daemonOptions(context) && !warned) {
         warned = true;
-        void vscode.window.showWarningMessage("The running daemon uses a protocol this version of PiMux does not support. PiMux will not stop it.");
+        host.log(`[pi] ${daemonProtocolDetails(list)}`);
+        void vscode.window.showWarningMessage(daemonCompatibilityMessage(list));
       }
       daemon = list;
       render();
@@ -211,18 +213,23 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
       const cfg = vscode.workspace.getConfiguration("pi");
       const native = list.protocol > LEGACY_PROTOCOL || cfg.get<boolean>("experimental.nativeDaemon", false);
       const executable = daemonExecutable(context.extensionPath, cfg.get<string>("daemonPath"), native);
-      if (await restartDaemon(list, executable)) {
+      if (await restartDaemon(list, executable, host.log)) {
         void vscode.window.showInformationMessage("Daemon restarted.");
       } else {
         const latest = await daemonList();
+        const waiting = latest?.sessions.find((s) => s.waiting);
+        const busy = latest?.sessions.find((s) => s.busy);
         const reason = latest?.pid !== list.pid ? "The daemon changed. Open Agent Sessions again."
-          : latest.sessions.some((s) => s.busy || s.waiting) ? "Wait for active sessions and pending approvals before restarting."
+          : waiting ? `Answer the pending request in “${title(waiting)}”, then try again.`
+          : busy ? `Wait for “${title(busy)}” to finish, then try again.`
           : latest.canRestartIdle ? "The daemon did not confirm an idle restart. Try again."
           : "Close idle chats to update this older daemon. It cannot drain them safely.";
         void vscode.window.showWarningMessage(reason);
       }
     } catch (err) {
-      void vscode.window.showErrorMessage(`Could not restart the daemon: ${err instanceof Error ? err.message : String(err)}`);
+      const details = (err as { daemonDetails?: string } | undefined)?.daemonDetails;
+      if (details) host.log(`[pi] ${details}`);
+      void vscode.window.showErrorMessage(`Could not update the daemon. ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       restarting = false;
       void refresh();
@@ -386,7 +393,8 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
       qp.hide();
       if (show) return show();
       if (s) void navigate(s, list?.canNavigate).catch((err) => {
-        void vscode.window.showErrorMessage(`Pi: ${err.message ?? err}`);
+        host.log(`[pi] Could not open session ${s.key}: ${err.message ?? err}`);
+        void vscode.window.showErrorMessage(`Could not open “${title(s)}”. Open Agent Sessions again to refresh the list.`);
       });
     });
     qp.onDidHide(() => qp.dispose());
