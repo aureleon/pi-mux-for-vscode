@@ -45,7 +45,6 @@ export function duration(ms: number): string {
 interface LocalSessionRow {
   title: string;
   cwd: string;
-  where: string;
   busy: boolean;
   waiting: number;
   show(): void;
@@ -213,8 +212,15 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
       const cfg = vscode.workspace.getConfiguration("pi");
       const native = list.protocol > LEGACY_PROTOCOL || cfg.get<boolean>("experimental.nativeDaemon", false);
       const executable = daemonExecutable(context.extensionPath, cfg.get<string>("daemonPath"), native);
-      if (await restartDaemon(list, executable)) void vscode.window.showInformationMessage("The session daemon restarted.");
-      else void vscode.window.showWarningMessage("The daemon was not restarted. It changed or still has live sessions.");
+      if (await restartDaemon(list, executable)) {
+        void vscode.window.showInformationMessage("Daemon restarted.");
+      } else {
+        const latest = await daemonList();
+        const reason = latest?.pid !== list.pid ? "The daemon changed. Open Agent Sessions again."
+          : latest.sessions.some((s) => s.busy || s.waiting) ? "Wait for active sessions and pending approvals before restarting."
+          : "Close idle chats before restarting this daemon. It cannot restart while they are open.";
+        void vscode.window.showWarningMessage(reason);
+      }
     } catch (err) {
       void vscode.window.showErrorMessage(`Could not restart the daemon: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -224,13 +230,8 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
   };
 
   const backendLabel = (profile?: string) => profile ?? "Pi";
-  const describe = (s: DaemonSession, profile?: string) => [
-    backendLabel(profile),
-    s.waiting ? "waits for your answer" : s.busy ? "working" : s.failed ? "agent stopped" : "idle",
-    s.attached ? "in another VS Code window" : `detached for ${duration(Date.now() - (s.detachedAt ?? Date.now()))}`,
-  ].join(" · ");
 
-  /** The settings of the daemon, as rows of the list. */
+  /** The settings in the header's separate picker. */
   const SETTINGS = [
     {
       key: "keepSessionsAlive", label: "Keep sessions alive", fallback: "off",
@@ -264,6 +265,18 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
     void refresh();
   };
 
+  const pickSettings = async (list?: DaemonList) => {
+    const setting = await vscode.window.showQuickPick(
+      SETTINGS.filter((st) => !host.isAcpActive() || st.key !== "detachedDialogs").map((st) => ({
+        label: st.label,
+        description: st.values.find((v) => v.value === valueOf(st))?.label ?? valueOf(st),
+        setting: st,
+      })),
+      { title: "Agent Sessions Settings", placeHolder: list ? daemonVersion(list) : "Daemon not running" },
+    );
+    if (setting) await change(setting.setting);
+  };
+
   const pick = async () => {
     const list = await daemonList();
     daemon = list;
@@ -276,20 +289,20 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
     // Skip tabs already in this window and idle Pi processes that have not made a session file.
     const sessions = known.filter((s) => s.backend === "acp" ? !localKeys.has(s.key) && (!s.attached || !!s.canReveal)
       : s.file ? !(s.attached && mine.has(path.resolve(s.file))) : !s.attached && (s.busy || !!s.waiting));
-    type Item = vscode.QuickPickItem & { s?: DaemonSession; setting?: Setting; show?: () => void };
+    type Item = vscode.QuickPickItem & { s?: DaemonSession; show?: () => void };
     const qp = vscode.window.createQuickPick<Item>();
     const stopButton: vscode.QuickInputButton = { iconPath: new vscode.ThemeIcon("debug-stop"), tooltip: "Stop this session" };
     const forgetButton: vscode.QuickInputButton = { iconPath: new vscode.ThemeIcon("trash"), tooltip: "Remove saved chat" };
     const toItem = (s: DaemonSession, profile?: string): Item => ({
-      label: `${s.waiting ? "$(question)" : s.busy ? "$(loading~spin)" : "$(circle-outline)"} ${title(s)}`,
-      description: describe(s, profile),
+      label: `$(${s.waiting ? "question" : s.busy ? "loading~spin" : s.failed ? "error" : s.attached ? "circle-outline" : "debug-disconnect"}) ${title(s)}`,
+      description: backendLabel(profile),
       buttons: s.backend === "acp" && s.failed && (list?.protocol ?? 0) >= PREVIOUS_PROTOCOL ? [forgetButton] : [stopButton],
       s,
     });
     const separator = (label: string): Item => ({ label, kind: vscode.QuickPickItemKind.Separator });
     const localItem = (r: LocalSessionRow, profile?: string): Item => ({
       label: `${r.waiting ? "$(question)" : "$(loading~spin)"} ${r.title}`,
-      description: `${backendLabel(profile)} · ${r.waiting ? "waits for your answer" : "working"} · ${r.where}`, show: r.show,
+      description: backendLabel(profile), show: r.show,
     });
     const workspaces = new Map<string, { waiting: boolean; profile?: string; item: Item }[]>();
     const add = (cwd: string, item: Item, waiting: number, profile?: string) => {
@@ -310,27 +323,29 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
     }
     const current = path.resolve(host.cwd());
     const folders = [...workspaces].sort(([a], [b]) => Number(b === current) - Number(a === current) || a.localeCompare(b));
-    const acpActive = host.isAcpActive();
-    if (acpActive) qp.title = "Agent Sessions · ACP permissions always wait for approval";
     for (const [, rows] of folders) rows.sort((a, b) => Number(b.waiting) - Number(a.waiting)
       || (a.profile ?? "").localeCompare(b.profile ?? ""));
-    const update = list && daemonUpdateAvailable(list);
-    const canRestart = update && canRestartDaemon(list);
-    const daemonItems: Item[] = list ? [
-      {
-        label: update ? "$(arrow-up) Daemon update available" : isCompatible(list) ? "Daemon running" : "Daemon protocol not supported",
-        description: `${daemonVersion(list)}${update && !canRestart ? " · Close live sessions to restart" : ""}`,
-        detail: update ? updateReason(list) : undefined,
-      },
-      ...(canRestart ? [{ label: "$(sync) Restart Daemon", show: () => void restart(list) }] : []),
-    ] : [{ label: "Daemon not running" }];
-    const footer: Item[] = [separator("Daemon"), ...daemonItems, separator("Settings"),
-      ...SETTINGS.filter((st) => !acpActive || st.key !== "detachedDialogs").map((st): Item => ({
-        label: `$(gear) ${st.label}`,
-        description: st.values.find((v) => v.value === valueOf(st))?.label ?? valueOf(st),
-        setting: st,
-      })),
-    ];
+    const names = new Map<string, number>();
+    for (const [folder] of folders) if (folder !== current) {
+      const name = path.basename(folder) || folder;
+      names.set(name, (names.get(name) ?? 0) + 1);
+    }
+    const heading = (folder: string) => {
+      const name = path.basename(folder) || folder;
+      return names.get(name) === 1 ? name : folder;
+    };
+    const settingsButton = { iconPath: new vscode.ThemeIcon("gear"), tooltip: "Agent Sessions Settings" };
+    const updateButton = list && daemonUpdateAvailable(list) ? {
+      iconPath: new vscode.ThemeIcon("arrow-up"),
+      tooltip: canRestartDaemon(list) ? "Restart Daemon to Apply Update" : "Daemon Update Available",
+    } : undefined;
+    qp.title = "Agent Sessions";
+    qp.buttons = updateButton ? [updateButton, settingsButton] : [settingsButton];
+    qp.onDidTriggerButton((button) => {
+      qp.hide();
+      if (list && button === updateButton) void restart(list);
+      else if (button === settingsButton) void pickSettings(list);
+    });
     const showItems = (value: string) => {
       const query = value.trim().toLowerCase();
       qp.items = [
@@ -340,20 +355,19 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
           return [
             ...(index ? [separator("")] : []),
             // VS Code puts a separator's label beside the first result. Give the path its own row.
-            ...(folder === current ? [] : [{ label: folder }]),
+            ...(folder === current ? [] : [{ label: heading(folder), alwaysShow: pathMatch }]),
             ...rows.map(({ item }) => pathMatch ? { ...item, alwaysShow: true } : item),
           ];
         }),
-        ...(folders.length ? [] : [separator("Sessions"), { label: "$(blank) No sessions to show" }]),
-        ...footer,
+        ...(folders.length ? [] : [{ label: "No sessions to show" }]),
       ];
       if (!query) {
-        const first = qp.items.find((row) => row.s || row.show || row.setting);
+        const first = qp.items.find((row) => row.s || row.show);
         if (first) qp.activeItems = [first];
       }
     };
     qp.matchOnDescription = true;
-    qp.placeholder = "Search sessions, workspaces, or settings";
+    qp.placeholder = "Search sessions or workspaces";
     showItems("");
     qp.onDidChangeValue(showItems);
     qp.onDidTriggerItemButton(async (e) => {
@@ -368,11 +382,10 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
       void refresh();
     });
     qp.onDidAccept(() => {
-      const { s, setting, show } = qp.selectedItems[0] ?? {};
-      if (!s && !setting && !show) return;
+      const { s, show } = qp.selectedItems[0] ?? {};
+      if (!s && !show) return;
       qp.hide();
       if (show) return show();
-      if (setting) return void change(setting);
       if (s) void navigate(s, list?.canNavigate).catch((err) => {
         void vscode.window.showErrorMessage(`Pi: ${err.message ?? err}`);
       });

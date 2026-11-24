@@ -59,8 +59,8 @@ function webviewOptions(extUri: vscode.Uri): vscode.WebviewOptions {
   };
 }
 
-function acpSessionRow(chat: AcpChat, where: string, show: () => void): AcpSessionRow {
-  return { title: chat.sessionTitle, cwd: chat.cwd, profile: chat.backendName, busy: chat.hasWork, waiting: chat.waiting, key: chat.attachedDaemonKey, where, show };
+function acpSessionRow(chat: AcpChat, show: () => void): AcpSessionRow {
+  return { title: chat.sessionTitle, cwd: chat.cwd, profile: chat.backendName, busy: chat.hasWork, waiting: chat.waiting, key: chat.attachedDaemonKey, show };
 }
 
 // ------------------------------------------------------------------ sidebar tiles
@@ -108,7 +108,7 @@ class SidebarTiles implements vscode.Disposable {
   }
 
   acpSessionRows(): AcpSessionRow[] {
-    return [...this.acpChats].map(([key, { c }]) => acpSessionRow(c, "sidebar", () => this.revealAcpTab(key)));
+    return [...this.acpChats].map(([key, { c }]) => acpSessionRow(c, () => this.revealAcpTab(key)));
   }
 
   private revealAcpTab(key: string) {
@@ -802,7 +802,7 @@ export function activate(context: vscode.ExtensionContext) {
     running: () => PiController.running(),
     acpSessions: () => [
       ...provider.acpSessionRows(),
-      ...[...acpPanels].map(([chat, panel]) => acpSessionRow(chat, "tab", () => {
+      ...[...acpPanels].map(([chat, panel]) => acpSessionRow(chat, () => {
         if (acpPanels.has(chat)) panel.reveal();
       })),
     ],

@@ -866,7 +866,6 @@ export class PiController implements vscode.Disposable {
       busy: b.busy,
       waiting: b.s.dialogs.size,
       daemonBacked: b.s.pi.daemonBacked,
-      where: b.background ? `${b.chat.host.kind} · in the background` : b.chat.host.kind,
       file: PiController.fileOf(b.s),
       show: () => {
         b.chat.host.reveal();

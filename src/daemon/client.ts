@@ -76,7 +76,7 @@ async function startDaemon(executable: string) {
 /** The native daemon saves stopped ACP chats. The Node.js daemon keeps them in memory. */
 export function canRestartDaemon(list: DaemonList): boolean {
   return list.sessions.every((s) => list.protocol > LEGACY_PROTOCOL && s.backend === "acp"
-    && s.failed && !s.attached && !s.busy && !s.waiting);
+    && s.failed && !s.busy && !s.waiting && (!s.attached || s.canRestoreContext === true));
 }
 
 /** Restart only the daemon the user saw. Shutdown without force rejects live sessions. */
