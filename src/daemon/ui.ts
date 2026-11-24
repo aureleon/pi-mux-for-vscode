@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import * as vscode from "vscode";
-import { LEGACY_PROTOCOL, PREVIOUS_PROTOCOL, type DaemonFinished, type DaemonRevealResult, type DaemonSession, type DialogPolicy } from "./protocol";
-import { daemonCall, daemonExecutable, daemonList, isCompatible, type DaemonOptions } from "./client";
+import { LEGACY_PROTOCOL, PREVIOUS_PROTOCOL, PROTOCOL, VERSION, type DaemonFinished, type DaemonList, type DaemonRevealResult, type DaemonSession, type DialogPolicy } from "./protocol";
+import { canRestartDaemon, daemonCall, daemonExecutable, daemonList, isCompatible, restartDaemon, type DaemonOptions } from "./client";
 
 /**
  * The one Pi item in the status bar. It shows the sessions that work in this window and the
@@ -61,6 +61,21 @@ export interface AcpSessionRow extends LocalSessionRow {
   key?: string;
 }
 
+function daemonUpdateAvailable(list: DaemonList): boolean {
+  if (!isCompatible(list)) return false;
+  if (list.protocol === LEGACY_PROTOCOL ? !list.canNavigate : list.protocol < PROTOCOL) return true;
+  const parts = (v?: string) => v?.match(/^(\d+)\.(\d+)\.(\d+)$/)?.slice(1).map(Number);
+  const current = parts(list.version), expected = parts(VERSION);
+  if (!current || !expected) return false;
+  const diff = expected.findIndex((part, i) => part !== current[i]);
+  return diff >= 0 && expected[diff] > current[diff];
+}
+
+const daemonVersion = (list: DaemonList) => [list.protocol <= LEGACY_PROTOCOL ? "Node.js" : "pimuxd",
+  list.version, `protocol ${list.protocol}`].filter(Boolean).join(" · ");
+const updateReason = (list: DaemonList) => list.canNavigate
+  ? "A newer daemon is available." : "Cross-window navigation and automatic reconnect need the update.";
+
 /** What the status bar needs from the chats. */
 export interface DaemonUiHost {
   cwd(): string;
@@ -105,11 +120,12 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
     if (mine.length > 5) vscode.window.showInformationMessage(`Pi finished ${mine.length - 5} more sessions while VS Code was disconnected. See the session list.`);
   };
 
-  /** The daemon's sessions at the last look. */
-  let known: DaemonSession[] = [];
+  /** The daemon's status at the last look. */
+  let daemon: DaemonList | undefined;
 
   /** Draw the item from the sessions of this window and the last list of the daemon. */
   const render = () => {
+    const known = daemon?.sessions ?? [];
     const pi = host.running(), acp = host.acpSessions();
     const localKeys = new Set(acp.map((s) => s.key));
     const localFiles = host.files();
@@ -120,16 +136,18 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
     const detached = known.filter((s) => !s.attached).length;
     // For a daemon-backed Pi chat without a file, only the daemon can identify its record.
     const waiting = [...other, ...acp, ...pi.filter((s) => !s.daemonBacked || !!s.file)].reduce((n, s) => n + s.waiting, 0);
+    const update = daemon && daemonUpdateAvailable(daemon);
     const parts = [waiting ? `$(question) ${waiting}` : "", working ? `$(loading~spin)${working > 1 ? ` ${working}` : ""}` : "",
-      detached ? `${detached} detached` : ""].filter(Boolean);
+      detached ? `${detached} detached` : "", update ? "$(arrow-up)" : ""].filter(Boolean);
     item.text = ["$(server-process)", parts.join(" · ")].filter(Boolean).join(" ");
     item.name = "Agent Sessions";
     const counts = [waiting ? `${waiting} waiting for an answer` : "", working ? `${working} working` : "", detached ? `${detached} detached` : ""].filter(Boolean);
-    item.accessibilityInformation = { label: ["Agent sessions", ...counts].join(", ") };
+    item.accessibilityInformation = { label: ["Agent sessions", ...counts, ...(update ? ["daemon update available"] : [])].join(", ") };
     item.backgroundColor = waiting ? new vscode.ThemeColor("statusBarItem.warningBackground") : undefined;
     item.tooltip = [
       ...counts,
-      daemonOptions(context) ? "Sessions keep working when VS Code closes or disconnects." : "Sessions stop when VS Code closes or disconnects.",
+      daemon ? daemonVersion(daemon) : "Daemon not running",
+      daemon && update ? `Daemon update available. ${updateReason(daemon)}` : "",
       "Click to show the sessions and the settings.",
     ].filter(Boolean).join("\n");
     item.show();
@@ -176,24 +194,32 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
       const list = await daemonList(claim ? workspaceCwds() : undefined);
       if (list && !isCompatible(list) && daemonOptions(context) && !warned) {
         warned = true;
-        const stop = "Stop Legacy Daemon";
-        const pick = await vscode.window.showWarningMessage(
-          "A daemon with another protocol is running. PiMux will not replace it while it has sessions.",
-          ...(list.protocol <= LEGACY_PROTOCOL ? [stop] : []),
-        );
-        if (pick === stop && await vscode.window.showWarningMessage(
-          "Stop the legacy daemon? Its running turns and in-memory ACP history will be lost.", { modal: true }, stop,
-        ) === stop) {
-          const latest = await daemonList();
-          if (latest?.pid === list.pid && latest.protocol === list.protocol) await daemonCall({ op: "retire" });
-        }
+        void vscode.window.showWarningMessage("The running daemon uses a protocol this version of PiMux does not support. PiMux will not stop it.");
       }
-      known = list?.sessions ?? [];
+      daemon = list;
       render();
       for (const s of list?.reconnect ?? []) openDetached(s, list?.canNavigate);
       if (list?.finished.length) await report(list.finished);
     } finally {
       refreshing = false;
+    }
+  };
+
+  let restarting = false;
+  const restart = async (list: DaemonList) => {
+    if (restarting) return;
+    restarting = true;
+    try {
+      const cfg = vscode.workspace.getConfiguration("pi");
+      const native = list.protocol > LEGACY_PROTOCOL || cfg.get<boolean>("experimental.nativeDaemon", false);
+      const executable = daemonExecutable(context.extensionPath, cfg.get<string>("daemonPath"), native);
+      if (await restartDaemon(list, executable)) void vscode.window.showInformationMessage("The session daemon restarted.");
+      else void vscode.window.showWarningMessage("The daemon was not restarted. It changed or still has live sessions.");
+    } catch (err) {
+      void vscode.window.showErrorMessage(`Could not restart the daemon: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      restarting = false;
+      void refresh();
     }
   };
 
@@ -240,7 +266,9 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
 
   const pick = async () => {
     const list = await daemonList();
-    known = list?.sessions ?? known;
+    daemon = list;
+    render();
+    const known = list?.sessions ?? [];
     const running = host.running();
     const localAcp = host.acpSessions();
     const localKeys = new Set(localAcp.map((s) => s.key));
@@ -286,7 +314,17 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
     if (acpActive) qp.title = "Agent Sessions · ACP permissions always wait for approval";
     for (const [, rows] of folders) rows.sort((a, b) => Number(b.waiting) - Number(a.waiting)
       || (a.profile ?? "").localeCompare(b.profile ?? ""));
-    const footer: Item[] = [separator("Settings"),
+    const update = list && daemonUpdateAvailable(list);
+    const canRestart = update && canRestartDaemon(list);
+    const daemonItems: Item[] = list ? [
+      {
+        label: update ? "$(arrow-up) Daemon update available" : isCompatible(list) ? "Daemon running" : "Daemon protocol not supported",
+        description: `${daemonVersion(list)}${update && !canRestart ? " · Close live sessions to restart" : ""}`,
+        detail: update ? updateReason(list) : undefined,
+      },
+      ...(canRestart ? [{ label: "$(sync) Restart Daemon", show: () => void restart(list) }] : []),
+    ] : [{ label: "Daemon not running" }];
+    const footer: Item[] = [separator("Daemon"), ...daemonItems, separator("Settings"),
       ...SETTINGS.filter((st) => !acpActive || st.key !== "detachedDialogs").map((st): Item => ({
         label: `$(gear) ${st.label}`,
         description: st.values.find((v) => v.value === valueOf(st))?.label ?? valueOf(st),

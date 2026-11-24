@@ -14,7 +14,7 @@ import * as path from "node:path";
 import { AcpSession } from "../acp/session";
 import type { AcpInput, AcpOutput } from "../acp/sessionProtocol";
 import {
-  BUILD, daemonDir, lineSplitter, LEGACY_PROTOCOL as PROTOCOL, socketPath, type AutoAnswer, type DaemonAcpAttached,
+  BUILD, daemonDir, lineSplitter, LEGACY_PROTOCOL as PROTOCOL, socketPath, VERSION, type AutoAnswer, type DaemonAcpAttached,
   type DaemonAcpAttachError, type DaemonAcpClose, type DaemonAttached, type DaemonFinished, type DaemonList,
   type DaemonOp, type DialogPolicy,
 } from "./protocol";
@@ -446,7 +446,7 @@ function listing(reconnectCwds?: string[]): DaemonList {
     s.reconnectUntil = undefined;
     return !("proc" in s && (s.exited || s.stopped));
   });
-  return { protocol: PROTOCOL, build: BUILD, pid: process.pid, canNavigate: true, sessions: rows, finished, reconnect };
+  return { protocol: PROTOCOL, build: BUILD, version: VERSION, pid: process.pid, canNavigate: true, sessions: rows, finished, reconnect };
 }
 
 let retiring = false;

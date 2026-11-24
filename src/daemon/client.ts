@@ -1,4 +1,7 @@
 import { spawn } from "node:child_process";
+import { constants } from "node:fs";
+import { access } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -68,6 +71,33 @@ async function startDaemon(executable: string) {
     if (child.exitCode !== null) break;
   }
   throw new Error("pimuxd did not start. Run pimuxd serve to see the error.");
+}
+
+/** The native daemon saves stopped ACP chats. The Node.js daemon keeps them in memory. */
+export function canRestartDaemon(list: DaemonList): boolean {
+  return list.sessions.every((s) => list.protocol > LEGACY_PROTOCOL && s.backend === "acp"
+    && s.failed && !s.attached && !s.busy && !s.waiting);
+}
+
+/** Restart only the daemon the user saw. Shutdown without force rejects live sessions. */
+export async function restartDaemon(expected: DaemonList, executable: string): Promise<boolean> {
+  const mode = path.basename(executable) === "pi-daemon.js" ? constants.R_OK : constants.X_OK;
+  const candidates = path.basename(executable) === executable
+    ? (process.env.PATH ?? "").split(path.delimiter).map((dir) => path.join(dir, executable)) : [executable];
+  const available = await Promise.all(candidates.map((file) => access(file, mode).then(() => true, () => false)));
+  if (!available.some(Boolean)) throw new Error(`Could not run ${executable}. Check the bundled daemon or pi.daemonPath.`);
+  const current = await daemonList();
+  if (!current || current.pid !== expected.pid || current.protocol !== expected.protocol || !canRestartDaemon(current)) return false;
+  if (!(await daemonCall<{ ok?: boolean }>({ op: "shutdown" }))?.ok) return false;
+  for (let i = 0; i < 50; i++) {
+    const list = await daemonList();
+    if (!list || list.pid !== current.pid) {
+      (await connectDaemon(executable)).destroy();
+      return true;
+    }
+    await delay(100);
+  }
+  throw new Error("The daemon did not stop.");
 }
 
 /** Check compatibility on every attach. Do not stop or replace a running daemon. */

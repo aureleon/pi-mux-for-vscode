@@ -3,8 +3,8 @@ import * as esbuild from "esbuild";
 
 const watch = process.argv.includes("--watch");
 
-// The time of the build. A daemon of an older build is replaced by the extension of a newer one (src/daemon/client.ts).
-const define = { __PI_BUILD__: String(Date.now()) };
+const { version } = JSON.parse(fs.readFileSync("package.json", "utf8"));
+const define = { __PI_BUILD__: String(Date.now()), __PI_VERSION__: JSON.stringify(version) };
 
 const configs = [
   {

@@ -8,6 +8,8 @@ export const PREVIOUS_PROTOCOL = 4;
 export const LEGACY_PROTOCOL = 3;
 
 declare const __PI_BUILD__: number | undefined;
+declare const __PI_VERSION__: string | undefined;
+export const VERSION = typeof __PI_VERSION__ === "string" ? __PI_VERSION__ : undefined;
 /**
  * Build timestamp used by the legacy daemon. pimuxd checks the wire protocol, not this timestamp.
  */
@@ -93,6 +95,7 @@ export interface DaemonList {
   protocol: number;
   /** `BUILD` of the daemon. The first daemons did not send it. */
   build?: number;
+  version?: string;
   pid: number;
   sessions: DaemonSession[];
   finished: DaemonFinished[];
