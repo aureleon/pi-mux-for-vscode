@@ -44,6 +44,7 @@ interface Navigation {
 
 interface Session extends Navigation {
   key: string;
+  spare?: boolean;
   proc: ChildProcessWithoutNullStreams;
   cwd: string;
   policy: DialogPolicy;
@@ -142,6 +143,7 @@ function openSession(op: Extract<DaemonOp, { op: "open" }>, sock: net.Socket): S
       held.client.end(JSON.stringify({ type: "daemon_exit", code: null, signal: null, error: "This session moved to another VS Code window." }) + "\n");
       held.client = undefined;
     }
+    held.spare = op.spare === true;
     attach(held, sock, op.policy, op.canReveal === true);
     return held;
   }
@@ -149,7 +151,7 @@ function openSession(op: Extract<DaemonOp, { op: "open" }>, sock: net.Socket): S
   let key = `s${++seq}`;
   while (acpSessions.has(key)) key = `s${++seq}`;
   const s: Session = {
-    key, proc, cwd: op.cwd, policy: op.policy, client: sock, busy: false, canReveal: op.canReveal === true,
+    key, proc, cwd: op.cwd, policy: op.policy, client: sock, busy: false, canReveal: op.canReveal === true, spare: op.spare === true,
     tail: [], dialogs: new Map(), ui: new Map(), file: target.file, id: target.id, startedAt: Date.now(), auto: [],
   };
   sessions.set(s.key, s);
@@ -326,6 +328,10 @@ function fromClient(s: Session, line: string) {
     } catch {
       return;
     }
+    if (rec.type === "daemon_set_spare") {
+      if (typeof rec.spare === "boolean") s.spare = rec.spare;
+      return;
+    }
     const sock = s.client;
     if (rec.type === "daemon_kill") {
       s.client = undefined;
@@ -430,7 +436,7 @@ function listing(reconnectCwds?: string[]): DaemonList {
   const rows = [
     ...[...sessions.values()].map((s) => ({
       key: s.key, pid: s.proc.pid, cwd: s.cwd, file: s.file, id: s.id, name: s.name, busy: s.busy,
-      waiting: s.dialogs.size, attached: !!s.client, canReveal: !!s.client && s.canReveal, detachedAt: s.detachedAt, startedAt: s.startedAt,
+      waiting: s.dialogs.size, attached: !!s.client, canReveal: !!s.client && s.canReveal, spare: s.spare, detachedAt: s.detachedAt, startedAt: s.startedAt,
     })),
     ...[...acpSessions.values()].map((s) => ({
       key: s.key, backend: "acp" as const, acpBackend: s.acpBackend, cwd: s.cwd, name: s.session.title, busy: s.session.hasWork,
@@ -446,7 +452,7 @@ function listing(reconnectCwds?: string[]): DaemonList {
     s.reconnectUntil = undefined;
     return !("proc" in s && (s.exited || s.stopped));
   });
-  return { protocol: PROTOCOL, build: BUILD, version: VERSION, pid: process.pid, canNavigate: true, sessions: rows, finished, reconnect };
+  return { protocol: PROTOCOL, build: BUILD, version: VERSION, pid: process.pid, canNavigate: true, canMarkSpare: true, sessions: rows, finished, reconnect };
 }
 
 let retiring = false;
@@ -521,6 +527,7 @@ const server = net.createServer((sock) => {
         if (!entry || entry.client || entry.exited || entry.stopped) {
           sock.end(JSON.stringify({ type: "daemon_exit", error: "This Pi session is no longer detached." }) + "\n");
         } else {
+          entry.spare = false;
           attach(entry, sock, op.policy, op.canReveal === true);
           s = entry;
         }

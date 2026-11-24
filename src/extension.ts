@@ -799,7 +799,7 @@ export function activate(context: vscode.ExtensionContext) {
   // The session daemon in the status bar (setting `pi.keepSessionsAlive`).
   const daemonUi = initDaemonUi(context, {
     cwd: workspaceCwd,
-    running: () => PiController.running(),
+    piSessions: () => PiController.sessionRows(),
     acpSessions: () => [
       ...provider.acpSessionRows(),
       ...[...acpPanels].map(([chat, panel]) => acpSessionRow(chat, () => {

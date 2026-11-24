@@ -14,7 +14,7 @@ use tokio::{
     process::Command,
 };
 
-pub const PROTOCOL: u64 = 7;
+pub const PROTOCOL: u64 = 8;
 
 fn directory() -> Result<PathBuf> {
     if let Some(path) = env::var_os("PIMUXD_DIR") {

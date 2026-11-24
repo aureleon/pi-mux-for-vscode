@@ -133,6 +133,7 @@ struct Session {
     detached_work: bool,
     journal_failed: bool,
     forgotten: bool,
+    spare: bool,
 }
 impl Session {
     fn new(key: String, cwd: String, pi: Option<PiSession>) -> Self {
@@ -158,6 +159,7 @@ impl Session {
             detached_work: false,
             journal_failed: false,
             forgotten: false,
+            spare: false,
         }
     }
     fn active(&self) -> bool {
@@ -176,7 +178,7 @@ impl Session {
             "file":p.and_then(PiSession::file),"id":p.and_then(PiSession::id),"backend":if p.is_some(){"pi"}else{"acp"},
             "busy":self.active(),"waiting":p.map_or(self.permissions.len(), PiSession::waiting),"failed":self.failed,
             "attached":self.controller.is_some(),"observers":self.clients.len().saturating_sub(usize::from(self.controller.is_some())),
-            "canReveal":self.reveal_target().is_some(),
+            "canReveal":self.reveal_target().is_some(),"spare":self.spare,
             "detachedAt":self.detached,"startedAt":self.started,"acpBackend":self.acp_backend,
             "canRestoreContext": self.child.is_none() && self.can_restore_context() })
     }
@@ -916,6 +918,7 @@ fn attach(
     } else if observe {
         tx.try_send(json!({"type":"daemon_observing","session":s.list()}))?;
     } else if takeover || detached_ms.is_some() {
+        s.spare = false;
         for m in
             s.pi.as_mut()
                 .unwrap()
@@ -990,6 +993,8 @@ fn open(shared: &Shared, state: &mut Server, op: &Value) -> Result<String> {
     let mut s = Session::new(key.clone(), cwd.into(), pi);
     if acp {
         s.acp_backend = acp_backend(op);
+    } else {
+        s.spare = op["spare"] == true;
     }
     s.child = Some(spawn_child(shared, &key, state.seq, op, acp, None)?);
     state.sessions.insert(key.clone(), s);
@@ -1105,7 +1110,7 @@ async fn connection(shared: Shared, sock: UnixStream, id: u64) -> Result<()> {
                     "list" | "hello" => {
                         let mut answer = json!({"protocol":PROTOCOL,"minProtocol":PROTOCOL,"version":env!("CARGO_PKG_VERSION"),
                             "pid":std::process::id(),"sessions":state.sessions.values().map(Session::list).collect::<Vec<_>>(),
-                            "finished":state.finished,"canNavigate":true,"canRestartIdle":true});
+                            "finished":state.finished,"canNavigate":true,"canRestartIdle":true,"canMarkSpare":true});
                         if let ("list", Some(cwds)) = (kind, op["reconnectCwds"].as_array()) {
                             let cwds = cwds
                                 .iter()
@@ -1285,6 +1290,12 @@ fn input(shared: &Shared, key: &str, id: u64, m: &Value) -> bool {
         return true;
     }
     match kind {
+        "daemon_set_spare" if s.pi.is_some() => {
+            if let Some(spare) = m["spare"].as_bool() {
+                s.spare = spare;
+            }
+            return true;
+        }
         "daemon_kill" | "acp_close" => {
             let _ = state.remove(key);
             return false;

@@ -79,9 +79,8 @@ const updateReason = (list: DaemonList) => list.canNavigate
 export interface DaemonUiHost {
   cwd(): string;
   isAcpActive(): boolean;
-  /** The Pi sessions that work in this window. */
-  running(): PiSessionRow[];
-  /** Include idle ACP tabs so a stale daemon record cannot count them as busy. */
+  /** Live Pi and ACP chats in this window, including idle ones. */
+  piSessions(): PiSessionRow[];
   acpSessions(): AcpSessionRow[];
   /** The session files that the processes of this window have open. */
   files(): Set<string>;
@@ -125,7 +124,7 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
   /** Draw the item from the sessions of this window and the last list of the daemon. */
   const render = () => {
     const known = daemon?.sessions ?? [];
-    const pi = host.running(), acp = host.acpSessions();
+    const pi = host.piSessions(), acp = host.acpSessions();
     const localKeys = new Set(acp.map((s) => s.key));
     const localFiles = host.files();
     const other = known.filter((s) => s.backend === "acp" ? !localKeys.has(s.key)
@@ -267,15 +266,15 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
   };
 
   const pickSettings = async (list?: DaemonList) => {
-    const setting = await vscode.window.showQuickPick(
-      SETTINGS.filter((st) => !host.isAcpActive() || st.key !== "detachedDialogs").map((st) => ({
+    const item = await vscode.window.showQuickPick<vscode.QuickPickItem & { setting?: Setting }>([
+      { label: list ? daemonVersion(list) : "Daemon not running", kind: vscode.QuickPickItemKind.Separator },
+      ...SETTINGS.filter((st) => !host.isAcpActive() || st.key !== "detachedDialogs").map((st) => ({
         label: st.label,
         description: st.values.find((v) => v.value === valueOf(st))?.label ?? valueOf(st),
         setting: st,
       })),
-      { title: "Agent Sessions Settings", placeHolder: list ? daemonVersion(list) : "Daemon not running" },
-    );
-    if (setting) await change(setting.setting);
+    ], { title: "Agent Sessions Settings", placeHolder: "Choose a setting" });
+    if (item?.setting) await change(item.setting);
   };
 
   const pick = async () => {
@@ -283,13 +282,13 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
     daemon = list;
     render();
     const known = list?.sessions ?? [];
-    const running = host.running();
+    const localPi = host.piSessions();
     const localAcp = host.acpSessions();
     const localKeys = new Set(localAcp.map((s) => s.key));
     const mine = host.files();
-    // Skip tabs already in this window and idle Pi processes that have not made a session file.
-    const sessions = known.filter((s) => s.backend === "acp" ? !localKeys.has(s.key) && (!s.attached || !!s.canReveal)
-      : s.file ? !(s.attached && mine.has(path.resolve(s.file))) : !s.attached && (s.busy || !!s.waiting));
+    // Spares can report a file path before they have a tab or a file on disk.
+    const sessions = known.filter((s) => !s.spare && (s.backend === "acp" ? !localKeys.has(s.key) && (!s.attached || !!s.canReveal)
+      : s.file ? !(s.attached && mine.has(path.resolve(s.file))) : !s.attached && (s.busy || !!s.waiting)));
     type Item = vscode.QuickPickItem & { s?: DaemonSession; show?: () => void };
     const qp = vscode.window.createQuickPick<Item>();
     const stopButton: vscode.QuickInputButton = { iconPath: new vscode.ThemeIcon("debug-stop"), tooltip: "Stop this session" };
@@ -302,7 +301,7 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
     });
     const separator = (label: string): Item => ({ label, kind: vscode.QuickPickItemKind.Separator });
     const localItem = (r: LocalSessionRow, profile?: string): Item => ({
-      label: `${r.waiting ? "$(question)" : "$(loading~spin)"} ${r.title}`,
+      label: `$(${r.waiting ? "question" : r.busy ? "loading~spin" : "circle-outline"}) ${r.title}`,
       description: backendLabel(profile), show: r.show,
     });
     const workspaces = new Map<string, { waiting: boolean; profile?: string; item: Item }[]>();
@@ -312,8 +311,8 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
       if (!rows) workspaces.set(folder, rows = []);
       rows.push({ waiting: waiting > 0, profile, item });
     };
-    for (const row of running) add(row.cwd, localItem(row), row.waiting);
-    for (const row of localAcp) if (row.busy || row.waiting) {
+    for (const row of localPi) add(row.cwd, localItem(row), row.waiting);
+    for (const row of localAcp) {
       const profile = row.profile || "ACP";
       add(row.cwd, localItem(row, profile), row.waiting, profile);
     }
@@ -327,13 +326,14 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
     for (const [, rows] of folders) rows.sort((a, b) => Number(b.waiting) - Number(a.waiting)
       || (a.profile ?? "").localeCompare(b.profile ?? ""));
     const names = new Map<string, number>();
-    for (const [folder] of folders) if (folder !== current) {
+    for (const [folder] of folders) {
       const name = path.basename(folder) || folder;
       names.set(name, (names.get(name) ?? 0) + 1);
     }
     const heading = (folder: string) => {
       const name = path.basename(folder) || folder;
-      return names.get(name) === 1 ? name : folder;
+      const label = names.get(name) === 1 ? name : folder;
+      return folder === current ? `${label} · Current workspace` : label;
     };
     const settingsButton = { iconPath: new vscode.ThemeIcon("gear"), tooltip: "Agent Sessions Settings" };
     const updateButton = list && daemonUpdateAvailable(list) ? {
@@ -350,13 +350,11 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
     const showItems = (value: string) => {
       const query = value.trim().toLowerCase();
       qp.items = [
-        ...folders.flatMap(([folder, rows], index): Item[] => {
+        ...folders.flatMap(([folder, rows]) => {
           // Let VS Code match titles and descriptions. Keep all rows for a path match.
           const pathMatch = !!query && folder.toLowerCase().includes(query);
           return [
-            ...(index ? [separator("")] : []),
-            // VS Code puts a separator's label beside the first result. Give the path its own row.
-            ...(folder === current ? [] : [{ label: heading(folder), alwaysShow: pathMatch }]),
+            separator(heading(folder)),
             ...rows.map(({ item }) => pathMatch ? { ...item, alwaysShow: true } : item),
           ];
         }),

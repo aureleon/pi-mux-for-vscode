@@ -442,8 +442,10 @@ export class PiController implements vscode.Disposable {
     if (!this.tabs.some((t) => t.key === key)) {
       // No tab (it was closed): a new session without a message becomes the spare again.
       const unwritten = !!s.state.sessionFile && !fs.existsSync(s.state.sessionFile);
-      if (unwritten && !this.spare && this.warmLimit) this.spare = s;
-      else s.pi.stop();
+      if (unwritten && !this.spare && this.warmLimit) {
+        s.pi.setSpare(true);
+        this.spare = s;
+      } else s.pi.stop();
       return;
     }
     if (this.warmLimit && s.state.sessionFile) {
@@ -482,7 +484,7 @@ export class PiController implements vscode.Disposable {
       if (user.some((a) => ["--session-id", "--no-session"].includes(a))) return;
       const command = cfg.get<string>("path")?.trim() || "pi";
       if (!this.spare && this.active && !this.disposed) {
-        const s = this.spawn(command, [...withoutSessionArgs(user), ...this.extensionArgs()], this.env);
+        const s = this.spawn(command, [...withoutSessionArgs(user), ...this.extensionArgs()], this.env, false, undefined, false, true);
         this.spare = s;
         try {
           s.state = await s.pi.request({ type: "get_state" });
@@ -650,11 +652,12 @@ export class PiController implements vscode.Disposable {
   }
 
   /** `takeover`: the user opens this session here, so it comes to this window if another client of the daemon has it. */
-  private spawn(command: string, args: string[], env: NodeJS.ProcessEnv, takeover = false, attachKey?: string, restoreAfterRestart = false): Session {
+  private spawn(command: string, args: string[], env: NodeJS.ProcessEnv, takeover = false, attachKey?: string, restoreAfterRestart = false,
+    spare = false): Session {
     this.output.appendLine(`[pi] starting: ${command} --mode rpc ${args.join(" ")} (cwd ${this.cwd})`);
     // With the session daemon, the process runs there and outlives this window (setting `pi.keepSessionsAlive`).
     const daemon = daemonOptions(this.context, !!attachKey || restoreAfterRestart);
-    const pi = new PiProcess(command, args, this.cwd, env, daemon && { ...daemon, takeover }, attachKey, restoreAfterRestart);
+    const pi = new PiProcess(command, args, this.cwd, env, daemon && { ...daemon, takeover }, attachKey, restoreAfterRestart, spare);
     const s = this.wrap(pi, command);
     pi.start();
     return s;
@@ -838,6 +841,7 @@ export class PiController implements vscode.Disposable {
     this.background.delete(s);
     this.warm = this.warm.filter((w) => w !== s);
     if (prev && prev !== s) this.park(prev);
+    s.pi.setSpare(false);
     this.active = s;
     this.updateStatus();
     await this.sendInit("reset");
@@ -867,15 +871,6 @@ export class PiController implements vscode.Disposable {
     PiController.updateSharedStatus();
   }
 
-  /** Sessions that work or wait for an answer, in all chats. */
-  private static working(): { chat: PiController; s: Session; background: boolean; busy: boolean }[] {
-    return [...PiController.all].flatMap((chat) =>
-      [chat.active, ...chat.background]
-        .filter((s): s is Session => !!s && s.pi.running)
-        .map((s) => ({ chat, s, background: s !== chat.active, busy: chat.isBusy(s) }))
-        .filter(({ s, busy }) => busy || s.dialogs.size > 0));
-  }
-
   private static updateSharedStatus() {
     PiController.onStatusChanged?.();
   }
@@ -892,20 +887,22 @@ export class PiController implements vscode.Disposable {
     return files;
   }
 
-  /** The sessions that work in this window, for the status bar item and its list. */
-  static running() {
-    return PiController.working().map((b) => ({
-      title: b.chat.titleOf(b.s),
-      cwd: b.s.pi.cwd,
-      busy: b.busy,
-      waiting: b.s.dialogs.size,
-      daemonBacked: b.s.pi.daemonBacked,
-      file: PiController.fileOf(b.s),
-      show: () => {
-        b.chat.host.reveal();
-        if (b.background) void b.chat.showBackground(b.s);
-      },
-    }));
+  /** Live chats in this window. The spare process has no tab to show. */
+  static sessionRows() {
+    return [...PiController.all].flatMap((chat) => [chat.active, ...chat.background, ...chat.warm]
+      .filter((s): s is Session => !!s && s.pi.running)
+      .map((s) => ({
+        title: chat.titleOf(s),
+        cwd: s.pi.cwd,
+        busy: chat.isBusy(s),
+        waiting: s.dialogs.size,
+        daemonBacked: s.pi.daemonBacked,
+        file: PiController.fileOf(s),
+        show: () => {
+          chat.host.reveal();
+          if (s !== chat.active && s.pi.running) void chat.showProcess(s);
+        },
+      })));
   }
 
   restart() {
@@ -1310,6 +1307,7 @@ export class PiController implements vscode.Disposable {
    * the other chat's modules consumed (for example the running child sessions).
    */
   private adopt(h: Handover): Session {
+    h.pi.setSpare(false);
     const s = this.wrap(h.pi);
     Object.assign(s, h.live);
     s.state = { ...h.state };

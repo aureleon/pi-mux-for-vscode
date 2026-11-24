@@ -120,8 +120,9 @@ if (process.argv[2] === "pi") {
     for (let i = 0; i < 100; i++) {
       try {
         const hello = await call({ op: "hello" });
-        assert.equal(hello.protocol, 7);
+        assert.equal(hello.protocol, 8);
         assert.equal(hello.canNavigate, true);
+        assert.equal(hello.canMarkSpare, true);
         assert.equal(hello.canRestartIdle, true);
         return;
       }
@@ -154,10 +155,21 @@ if (process.argv[2] === "pi") {
     // Skip Pi's --mode rpc prefix before launching the mock agent.
     const command = resolve("pi-mock");
     await writeFile(command, '#!/bin/sh\nshift 2\nexec "$@"\n', { mode: 0o700 });
-    const owner = await dial({ op: "open", command, args: [process.execPath, script, "pi"], env, cwd, canReveal: true });
+    const owner = await dial({ op: "open", command, args: [process.execPath, script, "pi"], env, cwd, canReveal: true, spare: true });
     owner.send({ type: "get_state" });
     const pid = (await owner.until((m) => m.type === "response")).data.pid;
-    const [{ key }] = (await list()).sessions;
+    const [{ key, spare }] = (await list()).sessions;
+    assert.equal(spare, true);
+    async function markSpare(value) {
+      owner.send({ type: "daemon_set_spare", spare: value });
+      const id = `after-mark-spare-${value}-${owner.messages.length}`;
+      owner.send({ type: "get_state", id });
+      await owner.until((m) => m.type === "response" && m.id === id);
+      assert.equal((await session(key)).spare, value);
+    }
+    await markSpare(false);
+    await markSpare(true);
+    await markSpare(false);
     const attach = { op: "pi_attach", key, policy: "deny" };
     assert.equal((await call({ ...attach, key: "missing-pi" })).type, "daemon_exit");
     assert.equal((await call({ ...attach, takeover: true })).type, "daemon_exit");

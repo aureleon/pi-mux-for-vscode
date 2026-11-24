@@ -3,7 +3,7 @@ import * as path from "node:path";
 import type { AcpBackend } from "../acp/config";
 
 /** Version of the records between the extension and the daemon. A daemon with another version is not used. */
-export const PROTOCOL = 7;
+export const PROTOCOL = 8;
 export const PREVIOUS_PROTOCOL = 4;
 export const LEGACY_PROTOCOL = 3;
 
@@ -33,7 +33,7 @@ export type DaemonOp =
   | {
     op: "open"; command: string; args: string[]; cwd: string; env: Record<string, string | undefined>; policy: DialogPolicy;
     /** Take the session from the client that has it (the user opened it here). Without it, such an open is refused. */
-    takeover?: boolean; canReveal?: boolean; canPrepareRestart?: boolean;
+    takeover?: boolean; canReveal?: boolean; canPrepareRestart?: boolean; spare?: boolean;
   }
   | { op: "pi_attach"; key: string; policy: DialogPolicy; canReveal?: boolean; canPrepareRestart?: boolean }
   | { op: "acp_open"; key: string; command: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv; acpBackend?: AcpBackend; canReveal?: boolean; canPrepareRestart?: boolean }
@@ -76,6 +76,8 @@ export interface DaemonSession {
   attached: boolean;
   /** The current owner can reveal this tab without giving up the session. */
   canReveal?: boolean;
+  /** A prewarmed Pi process with no tab. */
+  spare?: boolean;
   detachedAt?: number;
   startedAt: number;
 }
@@ -102,6 +104,7 @@ export interface DaemonList {
   finished: DaemonFinished[];
   canNavigate?: boolean;
   canRestartIdle?: boolean;
+  canMarkSpare?: boolean;
   /** Detached sessions requested for this window. The daemon returns each request once. */
   reconnect?: DaemonSession[];
 }

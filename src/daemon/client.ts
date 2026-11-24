@@ -131,7 +131,7 @@ export async function waitForDaemonReplacement(pid: number): Promise<void> {
 }
 
 /** Check compatibility on every attach. Do not stop or replace a running daemon. */
-export async function connectDaemon(executable: string, startIfMissing = true): Promise<net.Socket> {
+export async function connectDaemon(executable: string, startIfMissing = true, onHello?: (list: DaemonList) => void): Promise<net.Socket> {
   let sock: net.Socket;
   try { sock = await tryConnect(); }
   catch (err) {
@@ -148,6 +148,7 @@ export async function connectDaemon(executable: string, startIfMissing = true): 
         : "Could not verify the running session daemon.";
       throw Object.assign(new Error(message), { code: "PI_DAEMON_IN_USE" });
     }
+    onHello?.(list);
     return sock;
   } catch (e) {
     sock.destroy();

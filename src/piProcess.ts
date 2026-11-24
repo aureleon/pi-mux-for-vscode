@@ -31,6 +31,7 @@ export class PiProcess extends EventEmitter {
   private outbox?: string[];
   private restartToken?: number;
   private oldDaemonPid?: number;
+  private canMarkSpare = false;
   stderrTail = "";
 
   constructor(
@@ -41,6 +42,7 @@ export class PiProcess extends EventEmitter {
     private daemon?: DaemonOptions,
     private readonly attachKey?: string,
     private readonly restoreAfterRestart = false,
+    private spare = false,
   ) {
     super();
   }
@@ -62,7 +64,7 @@ export class PiProcess extends EventEmitter {
   private startInDaemon(daemon: DaemonOptions) {
     this.alive = true;
     this.outbox = [];
-    connectDaemon(daemon.script, !this.restoreAfterRestart).then(
+    connectDaemon(daemon.script, !this.restoreAfterRestart, (list) => { this.canMarkSpare = list.canMarkSpare === true; }).then(
       (sock) => {
         // Stopped while the connection came up: nothing is open in the daemon yet.
         if (!this.alive) return sock.destroy();
@@ -70,7 +72,7 @@ export class PiProcess extends EventEmitter {
         const op: DaemonOp = this.attachKey
           ? { op: "pi_attach", key: this.attachKey, policy: daemon.policy, canReveal: true, canPrepareRestart: true }
           : { op: "open", command: this.command, args: this.args, cwd: this.cwd, env: this.env, policy: daemon.policy,
-            takeover: daemon.takeover, canReveal: true, canPrepareRestart: true };
+            takeover: daemon.takeover, canReveal: true, canPrepareRestart: true, spare: this.spare };
         sock.write(JSON.stringify(op) + "\n");
         for (const line of this.outbox ?? []) sock.write(line);
         this.outbox = undefined;
@@ -221,6 +223,16 @@ export class PiProcess extends EventEmitter {
     if (this.proc) this.proc.stdin.write(line);
     else if (this.sock) this.sock.write(line);
     else this.outbox?.push(line);
+  }
+
+  /** Keep other windows from listing a process while it has no tab. */
+  setSpare(spare: boolean) {
+    if (this.spare === spare) return;
+    this.spare = spare;
+    if (this.sock && this.canMarkSpare) {
+      if (this.preparingRestart) this.vetoRestart();
+      this.sock.write(JSON.stringify({ type: "daemon_set_spare", spare }) + "\n");
+    }
   }
 
   /** Daemon mode: say a last word to the daemon and close the connection. */
