@@ -12,7 +12,8 @@ import { createPiTerminal, piTerminalName } from "./piTerminal";
 import { completePath } from "./pathComplete";
 import { openDirectory, openPath } from "./openPath";
 import { daemonOptions, daemonFiles, duration, revealSessionWindow } from "./daemon/ui";
-import { daemonList } from "./daemon/client";
+import { daemonList, waitForDaemonReplacement } from "./daemon/client";
+import { DAEMON_RESTART_MESSAGE } from "./daemon/protocol";
 import { activeModules, hiddenWidgets, hostModules, moduleEntryTypes, modulePiExtensions, type ExtSession, type HostIntegration, type HostIntegrationInstance } from "./integrations";
 
 const LAST_SESSION_KEY = "pi.lastSessionFile";
@@ -222,6 +223,8 @@ interface StartOptions {
   fresh?: boolean;
   /** Attach to this daemon session without starting or taking over a process. */
   attachKey?: string;
+  /** Reopen on the replacement daemon, never as a local process. */
+  restoreAfterRestart?: boolean;
 }
 
 /** Anything that can host the chat webview (sidebar view or editor panel). */
@@ -266,6 +269,7 @@ export class PiController implements vscode.Disposable {
   private webviewReady = false;
   private outbox: any[] = [];
   private starting?: Promise<void>;
+  private restoringDaemon = false;
   private env: NodeJS.ProcessEnv = process.env;
   private args: string[] = [];
   /** Integrated terminal running the pi TUI on this chat's session, while it owns the session. */
@@ -365,6 +369,7 @@ export class PiController implements vscode.Disposable {
 
   /** A module's busy state of `s` changed. A background session that is no longer busy is done. */
   private onBusyChanged(s: Session) {
+    if (s.pi.preparingRestart && this.isBusy(s)) s.pi.vetoRestart();
     if (this.background.has(s) && !this.isBusy(s)) {
       this.onBackgroundSettled(s);
       return;
@@ -530,6 +535,7 @@ export class PiController implements vscode.Disposable {
    * (open a tab, a new session) replaces it: the older start stops where it is (`openGen`).
    */
   async start(sessionFile?: string, sessionId?: string, opts: StartOptions = {}): Promise<void> {
+    if (!opts.restoreAfterRestart && (this.restoringDaemon || this.pi?.preparingRestart)) throw new Error(DAEMON_RESTART_MESSAGE);
     this.options.deferStart = false;
     if (this.starting && !sessionFile && !sessionId && !opts.fresh) return this.starting;
     const gen = ++this.openGen;
@@ -604,7 +610,7 @@ export class PiController implements vscode.Disposable {
     const command = cfg.get<string>("path")?.trim() || "pi";
     let args = [...(cfg.get<string[]>("args") ?? [])];
     // A second process must not continue the session the background one is writing to.
-    if (opts.keepRunning) args = withoutSessionArgs(args);
+    if (opts.keepRunning || opts.restoreAfterRestart) args = withoutSessionArgs(args);
     // Bridge extension (tree navigation and labels, which RPC lacks) and the pi sides of integrations.
     args.push(...this.extensionArgs());
 
@@ -634,9 +640,9 @@ export class PiController implements vscode.Disposable {
 
     this.args = args;
     this.pendingKey = claim ?? (sessionId ? this.tabs.find((t) => t.id === sessionId)?.key : undefined);
-    this.active = this.spawn(command, args, env, !opts.attachKey, opts.attachKey);
+    this.active = this.spawn(command, args, env, !opts.attachKey && !opts.restoreAfterRestart, opts.attachKey, opts.restoreAfterRestart);
     this.active.claim = claim;
-    if (!opts.attachKey) void this.adoptDetached(command, env);
+    if (!opts.attachKey && !opts.restoreAfterRestart) void this.adoptDetached(command, env);
     this.updateStatus();
     // After a preview of this file, "starting" would replace it with "Loading session".
     if (!(claim && this.previewFile === claim)) this.post({ type: "starting", fresh: !claim && !sessionId });
@@ -644,11 +650,11 @@ export class PiController implements vscode.Disposable {
   }
 
   /** `takeover`: the user opens this session here, so it comes to this window if another client of the daemon has it. */
-  private spawn(command: string, args: string[], env: NodeJS.ProcessEnv, takeover = false, attachKey?: string): Session {
+  private spawn(command: string, args: string[], env: NodeJS.ProcessEnv, takeover = false, attachKey?: string, restoreAfterRestart = false): Session {
     this.output.appendLine(`[pi] starting: ${command} --mode rpc ${args.join(" ")} (cwd ${this.cwd})`);
     // With the session daemon, the process runs there and outlives this window (setting `pi.keepSessionsAlive`).
-    const daemon = daemonOptions(this.context, !!attachKey);
-    const pi = new PiProcess(command, args, this.cwd, env, daemon && { ...daemon, takeover }, attachKey);
+    const daemon = daemonOptions(this.context, !!attachKey || restoreAfterRestart);
+    const pi = new PiProcess(command, args, this.cwd, env, daemon && { ...daemon, takeover }, attachKey, restoreAfterRestart);
     const s = this.wrap(pi, command);
     pi.start();
     return s;
@@ -675,6 +681,12 @@ export class PiController implements vscode.Disposable {
     pi.on("event", (e: RpcRecord) => this.onPiEvent(s, e));
     pi.on("stderr", (t: string) => this.output.append(t));
     pi.on("attached", (info: any) => this.onAttached(s, info));
+    pi.on("prepareRestart", (vote: (idle: boolean) => void) => {
+      // The daemon does not see integration work or a tab in the middle of switching.
+      const owned = this.active === s || this.spare === s || this.warm.includes(s);
+      vote(owned && !this.disposed && !this.terminal && !this.starting && !this.switching
+        && !this.restoringDaemon && !this.isBusy(s) && !s.dialogs.size && !s.queueBusy);
+    });
     pi.on("reveal", () => {
       if (this.active !== s && !this.background.has(s) && !this.warm.includes(s)) return;
       revealSessionWindow(() => {
@@ -685,7 +697,7 @@ export class PiController implements vscode.Disposable {
         }
       });
     });
-    pi.on("exit", (code: number | null, signal: string | null, err?: Error) => {
+    pi.on("exit", (code: number | null, signal: string | null, err?: Error & { code?: string; pid?: number }) => {
       this.output.appendLine(`[pi] exited code=${code} signal=${signal} ${err?.message ?? ""}`);
       const wasBusy = this.isBusy(s);
       s.state.isStreaming = false;
@@ -706,6 +718,10 @@ export class PiController implements vscode.Disposable {
         return;
       }
       if (this.active !== s) return;
+      if (err?.code === "PI_DAEMON_RESTART" && err.pid !== undefined && !this.disposed) {
+        void this.restoreDaemonSession(s, err.pid);
+        return;
+      }
       // The daemon went away (a newer build replaced it, or it crashed): the session is on disk, start it again.
       if ((err as any)?.code === "PI_DAEMON_LOST" && !this.disposed && Date.now() - this.daemonLostAt > 30_000) {
         this.daemonLostAt = Date.now();
@@ -721,6 +737,24 @@ export class PiController implements vscode.Disposable {
       this.updateStatus();
     });
     return s;
+  }
+
+  /** Keep the tab and its draft. Reopen from disk only after the old writer exits. */
+  private async restoreDaemonSession(s: Session, pid: number) {
+    this.restoringDaemon = true;
+    const file = PiController.fileOf(s);
+    this.post({ type: "starting", fresh: false });
+    try {
+      await waitForDaemonReplacement(pid);
+      if (this.disposed || this.active !== s) return;
+      const saved = file && fs.existsSync(file) ? file : undefined;
+      if (!saved && s.state.messageCount > 0) throw new Error("The saved Pi session file is missing.");
+      await this.start(saved, undefined, { restoreAfterRestart: true, fresh: !saved });
+    } catch (err) {
+      if (this.active === s) this.post({ type: "exited", hint: String((err as Error)?.message ?? err) });
+    } finally {
+      this.restoringDaemon = false;
+    }
   }
 
   /** The daemon gave this chat a session that ran without a VS Code window: say what happened in the meantime. */
@@ -1718,6 +1752,11 @@ export class PiController implements vscode.Disposable {
 
   async prompt(text: string, images: any[] | undefined, mode?: "steer" | "followUp") {
     if (this.terminal) throw new Error("This session is open in the terminal. Reattach to continue here.");
+    const message: HeldMessage = { text, images, mode: mode ?? "steer" };
+    if (this.restoringDaemon || this.pi?.preparingRestart) {
+      this.restoreQueue([message]);
+      throw new Error(DAEMON_RESTART_MESSAGE);
+    }
     if (!this.pi?.running) await this.start();
     const s = this.active;
     if (s?.compactionQueue && !this.isExtensionCommand(s, text)) {
@@ -1728,8 +1767,13 @@ export class PiController implements vscode.Disposable {
     // Always set the mode: pi ignores it when idle. Our isStreaming can lag behind pi (a get_state reply
     // from before a run started, or a run that a queued message just started), and without it pi
     // refuses the prompt with "Agent is already processing".
-    const res = s ? await this.sendPrompt(s, { text, images, mode: mode ?? "steer" }) : await this.req(promptCmd({ text, images, mode: mode ?? "steer" }));
-    if (res?.disposition === "handled") this.sendCommandsSoon();
+    try {
+      const res = s ? await this.sendPrompt(s, message) : await this.req(promptCmd(message));
+      if (res?.disposition === "handled") this.sendCommandsSoon();
+    } catch (err) {
+      if ((err as { code?: string })?.code === "PI_DAEMON_PREPARING") this.restoreQueue([message]);
+      throw err;
+    }
   }
 
   /** Pass a payload from the webview side of an integration to its host side. */
@@ -2010,6 +2054,7 @@ export class PiController implements vscode.Disposable {
    * the same session file and the transcript reloads with everything done in the TUI.
    */
   async openInTerminal() {
+    if (this.restoringDaemon || this.pi?.preparingRestart) throw new Error(DAEMON_RESTART_MESSAGE);
     if (this.terminal && vscode.window.terminals.includes(this.terminal)) {
       this.terminal.show();
       return;
@@ -2028,6 +2073,7 @@ export class PiController implements vscode.Disposable {
       const state = await this.req({ type: "get_state" });
       if (this.active) this.active.state = state;
     } catch {}
+    if (this.restoringDaemon || this.pi?.preparingRestart) throw new Error(DAEMON_RESTART_MESSAGE);
     // Hand over by exact session id: `--session-id` resumes that session, or creates it
     // under the same id if nothing was written yet, so reattaching finds the same session.
     const sessionId: string | undefined = this.state.sessionId;
@@ -2390,6 +2436,7 @@ export class PiController implements vscode.Disposable {
    * current session keeps running in the background instead of being interrupted.
    */
   private async openSession(id: string) {
+    if (this.restoringDaemon || this.pi?.preparingRestart) throw new Error(DAEMON_RESTART_MESSAGE);
     this.assertNoTerminal();
     // pi switches this process to another tab now (a quick click there and back): let the switch end
     // without its snapshot, then open from the session that pi has then.

@@ -3666,7 +3666,6 @@ export function mountChat(frame: HTMLElement, vscode: ChatApi, opts: MountOption
         insertText(m.text, m.replace);
         break;
       case "restoreQueue":
-        if (ACP) break;
         if (m.text) insertText(m.text, !input.value.trim());
         for (const image of m.images ?? []) attachments.push({ kind: "image", image, name: "image" });
         if (m.images?.length) renderAttachments();

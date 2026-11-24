@@ -1,5 +1,11 @@
+use serde_json::Value;
 use std::collections::HashMap;
 use tokio::process::Command;
+
+pub(crate) enum ChildInput {
+    Record(Value),
+    AcpRestartFence(u64),
+}
 
 #[derive(Clone)]
 pub(crate) struct Launch {

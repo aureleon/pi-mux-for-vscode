@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { Socket } from "node:net";
 import * as vscode from "vscode";
-import { connectDaemon } from "../daemon/client";
-import { lineSplitter, type DaemonOp } from "../daemon/protocol";
+import { connectDaemon, waitForDaemonReplacement } from "../daemon/client";
+import { DAEMON_RESTART_MESSAGE, lineSplitter, type DaemonOp, type DaemonRestartNotice } from "../daemon/protocol";
 import { openPath } from "../openPath";
 import { getShellEnv } from "../shellEnv";
 import { acpFingerprint, acpProfiles, defaultAcpProfile, pickAcpProfile, pickDefaultBackend, type AcpBackend, type AcpProfile } from "./config";
@@ -24,6 +24,9 @@ export class AcpChat implements vscode.Disposable {
   private attached = false;
   private disposed = false;
   private connecting = false;
+  private restartToken?: number;
+  private oldDaemonPid?: number;
+  private restoringDaemon = false;
   private connectionError?: string;
   private recovery?: { canRestoreContext?: boolean };
   private title = "New session";
@@ -71,6 +74,11 @@ export class AcpChat implements vscode.Disposable {
   }
 
   private send(message: AcpInput) {
+    if (this.restartToken !== undefined || this.restoringDaemon) {
+      if (message.type === "prompt") this.post({ type: "restoreQueue", text: message.text, images: message.images });
+      if (message.type !== "ready") this.post({ type: "error", message: DAEMON_RESTART_MESSAGE });
+      return;
+    }
     if (this.local) this.local.receive(message);
     else if (this.attached && this.socket?.writable) this.socket.write(JSON.stringify(message) + "\n");
   }
@@ -96,6 +104,7 @@ export class AcpChat implements vscode.Disposable {
         if (this.newChat) await vscode.commands.executeCommand("workbench.action.openSettings", "@id:pi.acp.profiles");
         break;
       case "restart":
+        if (this.restartToken !== undefined || this.restoringDaemon) throw new Error(DAEMON_RESTART_MESSAGE);
         if (this.connectionError) await this.start();
         else if (this.recovery && this.daemon) {
           const fresh = "Start Without Earlier Context";
@@ -111,6 +120,7 @@ export class AcpChat implements vscode.Disposable {
           const profile = saved ?? await pickAcpProfile(true);
           if (!profile) break;
           const launch = await this.agentConfig(profile);
+          if (this.restartToken !== undefined || this.restoringDaemon) throw new Error(DAEMON_RESTART_MESSAGE);
           if (this.attached) this.socket?.write(JSON.stringify({
             type: "acp_relaunch", ...launch, restoreContext: choice === restore,
           }) + "\n");
@@ -177,7 +187,8 @@ export class AcpChat implements vscode.Disposable {
         return;
       }
     }
-    if (images?.length || (text.trim() && !/^\/(?:compact|title)$/.test(text.trim()))) this.used = true;
+    if (this.restartToken === undefined && !this.restoringDaemon
+      && (images?.length || (text.trim() && !/^\/(?:compact|title)$/.test(text.trim())))) this.used = true;
     this.send({ type: "prompt", text, images });
   }
 
@@ -235,8 +246,8 @@ export class AcpChat implements vscode.Disposable {
     return { command: profile.command, args: profile.args, env, acpBackend: { name: profile.name } };
   }
 
-  private async start() {
-    if (this.connecting || this.local || this.socket || this.disposed) return;
+  private async start(afterRestart = false) {
+    if (this.connecting || this.local || this.socket || this.disposed || (this.restoringDaemon && !afterRestart)) return;
     this.connecting = true;
     this.connectionError = undefined;
     this.post({ type: "starting" });
@@ -245,13 +256,14 @@ export class AcpChat implements vscode.Disposable {
       if (!vscode.workspace.isTrusted) throw new Error("Trust this workspace before starting an ACP agent.");
       const existingKey = this.daemonKey ?? this.daemon?.key;
       if (existingKey && this.daemon) {
-        await this.connect(this.daemon.script, { op: "acp_attach", key: existingKey, canReveal: !!this.windowEvents });
+        await this.connect(this.daemon.script, { op: "acp_attach", key: existingKey, canReveal: !!this.windowEvents, canPrepareRestart: true }, afterRestart);
         return;
       }
       const launch = await this.agentConfig();
       if (this.disposed) return;
       if (this.daemon) {
-        await this.connect(this.daemon.script, { op: "acp_open", key: this.newKey, ...launch, cwd: this.cwd, canReveal: !!this.windowEvents });
+        await this.connect(this.daemon.script, { op: "acp_open", key: this.newKey, ...launch, cwd: this.cwd,
+          canReveal: !!this.windowEvents, canPrepareRestart: true });
       } else {
         this.local = new AcpSession({ cwd: this.cwd, post: (msg) => this.receive(msg), log: (text) => this.output.appendLine(text) });
         await this.local.start(launch.command, launch.args, launch.env);
@@ -263,24 +275,27 @@ export class AcpChat implements vscode.Disposable {
     }
   }
 
-  private async connect(script: string, op: DaemonOp) {
-    const sock = await connectDaemon(script);
+  private async connect(script: string, op: DaemonOp, afterRestart = false) {
+    const sock = await connectDaemon(script, !afterRestart);
     if (this.disposed) {
       sock.destroy();
       return;
     }
     this.socket = sock;
     const timeout = setTimeout(() => sock.destroy(new Error("The session daemon did not answer.")), 10_000);
-    sock.on("error", (e) => { if (this.socket === sock) this.fail(e.message); });
+    sock.on("error", (e) => { if (this.socket === sock && this.oldDaemonPid === undefined) this.fail(e.message); });
     sock.on("close", () => {
       clearTimeout(timeout);
       if (this.socket !== sock) return;
       this.socket = undefined;
       this.attached = false;
-      if (!this.connectionError) this.fail("Disconnected from the ACP session daemon. Use Restart to reconnect.");
+      const pid = this.oldDaemonPid;
+      this.oldDaemonPid = this.restartToken = undefined;
+      if (pid !== undefined) void this.restoreDaemonChat(pid);
+      else if (!this.connectionError) this.fail("Disconnected from the ACP session daemon. Use Restart to reconnect.");
     });
     sock.on("data", lineSplitter((line) => {
-      let m: AcpOutput | DaemonAcpAttached | { type: "acp_attachError"; message: string } | { type: "daemon_reveal" };
+      let m: AcpOutput | DaemonAcpAttached | DaemonRestartNotice | { type: "acp_attachError"; message: string } | { type: "daemon_reveal" };
       try { m = JSON.parse(line); } catch { return; }
       if (this.disposed) return;
       if (m.type === "acp_attached") {
@@ -294,9 +309,32 @@ export class AcpChat implements vscode.Disposable {
         sock.destroy();
       } else if (m.type === "daemon_reveal") {
         if (this.attached) this.windowEvents?.reveal();
+      } else if (m.type === "daemon_prepare_restart") {
+        if (!this.attached || !Number.isSafeInteger(m.token)) return;
+        const ready = !this.connecting && !this.restoringDaemon && !this.hasWork && !this.operation && !this.waiting && this.restartToken === undefined;
+        if (ready) this.restartToken = m.token;
+        sock.write(JSON.stringify({ type: "daemon_restart_vote", token: m.token, ready }) + "\n");
+      } else if (m.type === "daemon_cancel_restart") {
+        if (m.token === this.restartToken) this.restartToken = undefined;
+      } else if (m.type === "daemon_restarting") {
+        if (m.token === this.restartToken && Number.isSafeInteger(m.pid) && m.pid > 0) this.oldDaemonPid = m.pid;
       } else if (this.attached) this.receive(m);
     }));
     sock.write(JSON.stringify(op) + "\n");
+  }
+
+  /** Reattach to the checkpoint, without relaunching the agent or resending a prompt. */
+  private async restoreDaemonChat(pid: number) {
+    this.restoringDaemon = true;
+    this.post({ type: "acpStatus", ready: false });
+    try {
+      await waitForDaemonReplacement(pid);
+      if (!this.disposed) await this.start(true);
+    } catch (err) {
+      this.fail(String((err as Error)?.message ?? err));
+    } finally {
+      this.restoringDaemon = false;
+    }
   }
 
   private fail(message: string) {

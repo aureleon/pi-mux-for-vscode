@@ -1,10 +1,13 @@
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_AUTO_ANSWERS: usize = 100;
 const MAX_REPLAY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REPLAY_EVENTS: usize = 160;
+const MAX_PREFLIGHTS: usize = 64;
+pub(crate) const RESTART_RPC_PREFIX: &str = "pimuxd-restart:";
 
 #[derive(Clone, Copy)]
 enum Policy {
@@ -94,6 +97,10 @@ pub(crate) struct PiSession {
     id: Option<String>,
     name: Option<String>,
     auto: Vec<Value>,
+    preflights: HashMap<String, &'static str>,
+    unknown_preflight: bool,
+    compacting: bool,
+    retrying: bool,
 }
 
 impl PiSession {
@@ -112,6 +119,10 @@ impl PiSession {
             id,
             name: None,
             auto: Vec::new(),
+            preflights: HashMap::new(),
+            unknown_preflight: false,
+            compacting: false,
+            retrying: false,
         }
     }
 
@@ -158,7 +169,50 @@ impl PiSession {
         vec![msg.clone()]
     }
 
+    // Record input only once the child queue accepted it. An input hook can still be
+    // running before Pi publishes a run or reports queued messages in get_state.
+    pub fn record_input(&mut self, msg: &Value) {
+        let command = match msg["type"].as_str() {
+            Some("prompt") => "prompt",
+            Some("steer") => "steer",
+            Some("follow_up") => "follow_up",
+            _ => return,
+        };
+        if let Some(id) = msg["id"].as_str().filter(|id| id.len() <= 1024) {
+            if self.preflights.len() < MAX_PREFLIGHTS && !self.preflights.contains_key(id) {
+                self.preflights.insert(id.to_owned(), command);
+                return;
+            }
+        }
+        self.unknown_preflight = true;
+    }
+
+    pub fn has_restart_work(&self) -> bool {
+        self.unknown_preflight || !self.preflights.is_empty() || self.compacting || self.retrying
+    }
+
     pub fn output(&mut self, msg: &Value, attached: bool) -> Vec<Value> {
+        if msg["type"] == "response" {
+            if let Some(id) = msg["id"].as_str() {
+                if self
+                    .preflights
+                    .get(id)
+                    .is_some_and(|command| msg["command"] == *command)
+                {
+                    let command = self.preflights.remove(id).unwrap();
+                    // Current Pi only reports started after its runtime marks the run active.
+                    // Older success responses don't establish whether preflight is finished.
+                    let confirmed = msg["success"] == false
+                        || (msg["success"] == true
+                            && match msg["data"]["disposition"].as_str() {
+                                Some("handled" | "queued") => true,
+                                Some("started") => command == "prompt",
+                                _ => false,
+                            });
+                    self.unknown_preflight |= !confirmed;
+                }
+            }
+        }
         self.expire_dialogs();
         match msg["type"].as_str() {
             Some("agent_start") => {
@@ -173,6 +227,10 @@ impl PiSession {
                 self.clear_tail();
                 self.update_ui(UiKey::Queue, None);
             }
+            Some("compaction_start" | "auto_compaction_start") => self.compacting = true,
+            Some("compaction_end" | "auto_compaction_end") => self.compacting = false,
+            Some("auto_retry_start") => self.retrying = true,
+            Some("auto_retry_end") => self.retrying = false,
             Some("message_end") => self.clear_tail(),
             Some("queue_update") => self.update_ui(UiKey::Queue, Some(msg)),
             Some("response")
@@ -228,9 +286,11 @@ impl PiSession {
         Vec::new()
     }
 
-    /// The client already requests state and messages. No daemon polls need filtering.
-    pub fn private_output(&self, _msg: &Value) -> bool {
-        false
+    pub fn private_output(&self, msg: &Value) -> bool {
+        msg["type"] == "response"
+            && msg["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with(RESTART_RPC_PREFIX))
     }
 
     pub fn detached(&mut self) -> Vec<Value> {
@@ -424,6 +484,28 @@ mod tests {
         assert!(!pi.key_matches(&args(&["--session-id=one"]), "/work"));
         assert!(pi.key_matches(&args(&["--session=other.jsonl"]), "/work"));
         assert_eq!(pi.attach(None, 10)[0]["name"], "Other");
+    }
+
+    #[test]
+    fn restart_requires_confirmed_pi_preflight() {
+        for (command, disposition, confirmed) in [
+            ("prompt", "started", true),
+            ("prompt", "handled", true),
+            ("steer", "queued", true),
+            ("follow_up", "queued", true),
+            ("prompt", "", false),
+        ] {
+            let mut pi = PiSession::new(&[], "/work", "wait");
+            pi.record_input(&json!({"type":command,"id":"vsc-1"}));
+            assert!(pi.has_restart_work());
+            pi.output(
+                &json!({"type":"response","command":"get_state","id":"vsc-1","success":true}),
+                true,
+            );
+            assert!(pi.has_restart_work());
+            pi.output(&json!({"type":"response","command":command,"id":"vsc-1","success":true,"data":{"disposition":disposition}}), true);
+            assert_eq!(pi.has_restart_work(), !confirmed, "{command} {disposition}");
+        }
     }
 
     #[test]

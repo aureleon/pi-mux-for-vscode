@@ -1,5 +1,8 @@
 use super::session::Session;
-use crate::{agent::Launch, jsonl::record};
+use crate::{
+    agent::{ChildInput, Launch},
+    jsonl::record,
+};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -538,7 +541,7 @@ pub(crate) async fn run(
     restore: bool,
     stdin: &mut ChildStdin,
     stdout: &mut (impl AsyncBufRead + Unpin),
-    input: &mut mpsc::Receiver<Value>,
+    input: &mut mpsc::Receiver<ChildInput>,
     stop: &mut oneshot::Receiver<()>,
     mut emit: impl FnMut(Value),
 ) -> Result<()> {
@@ -567,12 +570,23 @@ pub(crate) async fn run(
     let mut tick = time::interval(Duration::from_secs(1));
     let mut line = Vec::new();
     let mut title_task: Option<(u64, oneshot::Receiver<Result<String>>)> = None;
+    let mut prepared = None;
     loop {
         let records = tokio::select! {
             biased;
             _ = &mut *stop => return Ok(()),
             next = input.recv() => match next {
-                Some(m) if m["type"] == "acpTitleRequest" => {
+                Some(ChildInput::AcpRestartFence(token)) => {
+                    // The fence follows earlier owner input in the same queue.
+                    let idle = c.session_id.is_some() && c.pending.is_empty()
+                        && c.permissions.is_empty() && c.cancel_deadline.is_none()
+                        && title_task.is_none() && c.state.can_prepare_restart();
+                    prepared = idle.then_some(token);
+                    emit(json!({"type":"pimuxRestartFence","token":token,
+                        "checkpoint":idle.then(|| c.state.checkpoint())}));
+                    vec![]
+                }
+                Some(ChildInput::Record(m)) if m["type"] == "acpTitleRequest" => {
                     if c.session_id.is_some() && title_task.is_none() {
                         let seed = c.state.title_seed();
                         if seed.is_empty() { emit(error("Send a text prompt before generating a title.")); }
@@ -595,7 +609,7 @@ pub(crate) async fn run(
                     }
                     vec![]
                 }
-                Some(m) => c.input(&m,&mut emit),
+                Some(ChildInput::Record(m)) => c.input(&m,&mut emit),
                 None => return Ok(()),
             },
             result = async {
@@ -635,7 +649,17 @@ pub(crate) async fn run(
                 }
                 let m = serde_json::from_slice::<Value>(&line);
                 line.clear();
-                match m { Ok(m) => c.incoming(&m,&mut emit)?, Err(_) => vec![] }
+                match m {
+                    Ok(m) => {
+                        if m["method"] == "session/update" && m["params"]["sessionId"].as_str() == c.session_id.as_deref() {
+                            if let Some(token) = prepared.take() {
+                                emit(json!({"type":"pimuxRestartChanged","token":token}));
+                            }
+                        }
+                        c.incoming(&m,&mut emit)?
+                    }
+                    Err(_) => vec![],
+                }
             },
         };
         // Saving the turn checkpoint can stop the session. Don't forward the prompt in that case.

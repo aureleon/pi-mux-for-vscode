@@ -75,6 +75,7 @@ async function startDaemon(executable: string) {
 
 /** The native daemon saves stopped ACP chats. The Node.js daemon keeps them in memory. */
 export function canRestartDaemon(list: DaemonList): boolean {
+  if (list.canRestartIdle) return list.sessions.every((s) => !s.busy && !s.waiting);
   return list.sessions.every((s) => list.protocol > LEGACY_PROTOCOL && s.backend === "acp"
     && s.failed && !s.busy && !s.waiting && (!s.attached || s.canRestoreContext === true));
 }
@@ -88,11 +89,25 @@ export async function restartDaemon(expected: DaemonList, executable: string): P
   if (!available.some(Boolean)) throw new Error(`Could not run ${executable}. Check the bundled daemon or pi.daemonPath.`);
   const current = await daemonList();
   if (!current || current.pid !== expected.pid || current.protocol !== expected.protocol || !canRestartDaemon(current)) return false;
-  if (!(await daemonCall<{ ok?: boolean }>({ op: "shutdown" }))?.ok) return false;
-  for (let i = 0; i < 50; i++) {
+  if (current.canRestartIdle && path.basename(executable) === "pi-daemon.js") {
+    throw new Error("Use a native daemon to keep saved ACP chats available after restart.");
+  }
+  const op: DaemonOp = current.canRestartIdle ? { op: "restart_idle", pid: current.pid } : { op: "shutdown" };
+  const result = await daemonCall<{ ok?: boolean; error?: string }>(op);
+  if (!result?.ok) {
+    if (current.canRestartIdle && result?.error) throw new Error(result.error);
+    return false;
+  }
+  for (let i = 0; i < 100; i++) {
     const list = await daemonList();
-    if (!list || list.pid !== current.pid) {
+    if (list && list.pid !== current.pid) {
+      if (!isCompatible(list) || (current.canRestartIdle && !list.canRestartIdle)) throw new Error("The replacement daemon does not support idle restart.");
+      return true;
+    }
+    // The native daemon holds its lock until it reaps the old children.
+    if (!list && (!current.canRestartIdle || !pidExists(current.pid))) {
       (await connectDaemon(executable)).destroy();
+      if (current.canRestartIdle && !(await daemonList())?.canRestartIdle) throw new Error("The replacement daemon does not support idle restart.");
       return true;
     }
     await delay(100);
@@ -100,11 +115,27 @@ export async function restartDaemon(expected: DaemonList, executable: string): P
   throw new Error("The daemon did not stop.");
 }
 
+function pidExists(pid: number): boolean {
+  try { process.kill(pid, 0); return true; }
+  catch (err) { return (err as NodeJS.ErrnoException).code !== "ESRCH"; }
+}
+
+/** The owner of the update starts the replacement. Other windows must not start their own. */
+export async function waitForDaemonReplacement(pid: number): Promise<void> {
+  for (let i = 0; i < 150; i++) {
+    const list = await daemonList();
+    if (list && list.pid !== pid && list.canRestartIdle && isCompatible(list)) return;
+    await delay(100);
+  }
+  throw new Error("The replacement daemon did not start.");
+}
+
 /** Check compatibility on every attach. Do not stop or replace a running daemon. */
-export async function connectDaemon(executable: string): Promise<net.Socket> {
+export async function connectDaemon(executable: string, startIfMissing = true): Promise<net.Socket> {
   let sock: net.Socket;
   try { sock = await tryConnect(); }
-  catch {
+  catch (err) {
+    if (!startIfMissing) throw err;
     starting ??= startDaemon(executable).finally(() => (starting = undefined));
     await starting;
     sock = await tryConnect();

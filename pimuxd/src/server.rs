@@ -1,9 +1,9 @@
 use crate::{
     acp,
-    agent::Launch,
+    agent::{ChildInput, Launch},
     journal::{valid_key, Journal},
     jsonl::record,
-    pi::{self, PiSession},
+    pi::{self, PiSession, RESTART_RPC_PREFIX},
     PROTOCOL,
 };
 use anyhow::{bail, Context, Result};
@@ -30,6 +30,9 @@ const QUEUE: usize = 256;
 const CHILD_QUEUE: usize = 8;
 const IDLE_MS: u64 = 15 * 60 * 1000;
 const RECONNECT_TTL: Duration = Duration::from_secs(60);
+const RESTART_TIMEOUT: Duration = Duration::from_secs(2);
+const RESTART_NOTICE_TIMEOUT: Duration = Duration::from_secs(1);
+const RESTART_IN_PROGRESS: &str = "daemon restart in progress. Try again shortly.";
 
 type Tx = mpsc::Sender<Value>;
 type Shared = Arc<Mutex<Server>>;
@@ -88,9 +91,16 @@ fn acp_backend(op: &Value) -> Value {
 }
 
 struct Child {
-    tx: Tx,
-    kill: oneshot::Sender<()>,
+    tx: mpsc::Sender<ChildInput>,
+    kill: Option<oneshot::Sender<()>>,
     generation: u64,
+}
+impl Child {
+    fn stop(&mut self) {
+        if let Some(kill) = self.kill.take() {
+            let _ = kill.send(());
+        }
+    }
 }
 struct Viewer {
     tx: Tx,
@@ -99,6 +109,7 @@ struct Viewer {
 struct Controller {
     id: u64,
     can_reveal: bool,
+    can_prepare_restart: bool,
 }
 struct Session {
     key: String,
@@ -209,15 +220,46 @@ impl Session {
             && self.checkpoint["acpBackend"]["fingerprint"] == self.acp_backend["fingerprint"]
     }
     fn send(&self, m: Value) -> bool {
+        self.send_child(ChildInput::Record(m))
+    }
+    fn send_child(&self, m: ChildInput) -> bool {
         self.child
             .as_ref()
             .is_some_and(|c| c.tx.try_send(m).is_ok())
     }
+    fn restart_owner(&self) -> Result<(&Child, &Controller, &Tx)> {
+        let child = self.child.as_ref().context("agent exited")?;
+        if self.forgotten || self.failed || self.journal_failed || child.kill.is_none() {
+            bail!("{}: agent is stopping or failed", self.key);
+        }
+        if self.active() || self.pi.as_ref().is_some_and(PiSession::has_restart_work) {
+            bail!(
+                "{}: agent has active, waiting, or unconfirmed work",
+                self.key
+            );
+        }
+        let owner = self
+            .controller
+            .as_ref()
+            .with_context(|| format!("{}: live agent is detached", self.key))?;
+        if !owner.can_prepare_restart {
+            bail!("{}: controller does not support idle restart", self.key);
+        }
+        let viewer = self
+            .clients
+            .get(&owner.id)
+            .filter(|v| !v.tx.is_closed())
+            .with_context(|| format!("{}: controller disconnected", self.key))?;
+        Ok((child, owner, &viewer.tx))
+    }
+    fn acp_checkpoint(&self, m: &Value) -> Value {
+        json!({"key":self.key,"cwd":self.cwd,"startedAt":self.started,"title":m["title"],"agentSessionId":m["agentSessionId"],
+            "messages":m["messages"],"busy":m["busy"],"acpBackend":self.acp_backend})
+    }
     fn publish(&mut self, m: Value, controller_only: bool) {
         let controller = self.controller_id();
         self.clients.retain(|&id, viewer| {
-            (controller_only && Some(id) != controller)
-                || viewer.tx.try_send(m.clone()).is_ok()
+            (controller_only && Some(id) != controller) || viewer.tx.try_send(m.clone()).is_ok()
         });
         if controller.is_some_and(|id| !self.clients.contains_key(&id)) {
             self.controller = None;
@@ -246,6 +288,30 @@ impl Session {
         ]
     }
 }
+enum RestartPhase {
+    AwaitVote,
+    Probe,
+    Ready(Option<PathBuf>),
+}
+struct RestartPeer {
+    owner: u64,
+    generation: u64,
+    phase: RestartPhase,
+    terminal: mpsc::OwnedPermit<Value>,
+}
+struct Restart {
+    token: u64,
+    requester: u64,
+    deadline: Instant,
+    peers: HashMap<String, RestartPeer>,
+    result: oneshot::Sender<Result<()>>,
+}
+struct RestartCommit {
+    token: u64,
+    pending_writes: HashSet<u64>,
+    deadline: Instant,
+}
+
 struct Server {
     sessions: HashMap<String, Session>,
     journal: Journal,
@@ -253,8 +319,197 @@ struct Server {
     logs: VecDeque<(String, Value)>,
     finished: Vec<Value>,
     shutdown: bool,
+    restart: Option<Restart>,
+    restart_commit: Option<RestartCommit>,
 }
 impl Server {
+    fn begin_restart(
+        &mut self,
+        pid: &Value,
+        requester: u64,
+    ) -> Result<(u64, oneshot::Receiver<Result<()>>)> {
+        if pid.as_u64() != Some(u64::from(std::process::id())) {
+            bail!("daemon PID changed. Refresh status and try again.");
+        }
+        if self.shutdown || self.restart.is_some() {
+            bail!("{RESTART_IN_PROGRESS}");
+        }
+        if self.sessions.values().any(|session| session.journal_failed) {
+            bail!("An ACP chat could not be saved. Fix the journal before restarting.");
+        }
+        // Reserve space for both notices before freezing any owner. An abort must
+        // be able to unfreeze every owner, even if the normal output queue fills.
+        let mut peers = HashMap::new();
+        let mut prepare = Vec::new();
+        for session in self.sessions.values().filter(|s| s.child.is_some()) {
+            let (child, owner, tx) = session.restart_owner()?;
+            let reserve = || {
+                tx.clone().try_reserve_owned().map_err(|_| {
+                    anyhow::anyhow!("{}: controller output is unavailable", session.key)
+                })
+            };
+            prepare.push(reserve()?);
+            peers.insert(
+                session.key.clone(),
+                RestartPeer {
+                    owner: owner.id,
+                    generation: child.generation,
+                    phase: RestartPhase::AwaitVote,
+                    terminal: reserve()?,
+                },
+            );
+        }
+        self.seq += 1;
+        let token = self.seq;
+        let (result, done) = oneshot::channel();
+        self.restart = Some(Restart {
+            token,
+            requester,
+            deadline: Instant::now() + RESTART_TIMEOUT,
+            peers,
+            result,
+        });
+        for permit in prepare {
+            permit.send(json!({"type":"daemon_prepare_restart","token":token}));
+        }
+        self.maybe_commit_restart();
+        Ok((token, done))
+    }
+
+    fn cancel_restart(&mut self, error: impl std::fmt::Display) {
+        if let Some(restart) = self.restart.take() {
+            for peer in restart.peers.into_values() {
+                peer.terminal
+                    .send(json!({"type":"daemon_cancel_restart","token":restart.token}));
+            }
+            let _ = restart.result.send(Err(anyhow::anyhow!("{error}")));
+        }
+    }
+
+    fn restart_vote(&mut self, key: &str, id: u64, msg: &Value) {
+        let Some(restart) = &mut self.restart else {
+            return;
+        };
+        let Some(peer) = restart
+            .peers
+            .get_mut(key)
+            .filter(|peer| peer.owner == id && msg["token"].as_u64() == Some(restart.token))
+        else {
+            return;
+        };
+        // The owner can discover local work after voting ready, while another peer is preparing.
+        match msg["ready"].as_bool() {
+            Some(false) => {
+                self.cancel_restart(format_args!("{key}: controller is not ready to restart"));
+                return;
+            }
+            Some(true) if matches!(peer.phase, RestartPhase::AwaitVote) => {}
+            _ => return,
+        }
+        let s = &self.sessions[key];
+        let Ok((child, _, _)) = s.restart_owner() else {
+            self.cancel_restart(format_args!("{key}: controller or agent is no longer idle"));
+            return;
+        };
+        // Leave space for owner input that races the probe and cancels the attempt.
+        if child.tx.capacity() < 2 {
+            self.cancel_restart(format_args!(
+                "{key}: agent restart probe queue is unavailable"
+            ));
+            return;
+        }
+        let probe = if s.pi.is_some() {
+            ChildInput::Record(
+                json!({"type":"get_state","id":restart_rpc_id(restart.token, child.generation)}),
+            )
+        } else {
+            ChildInput::AcpRestartFence(restart.token)
+        };
+        if s.send_child(probe) {
+            peer.phase = RestartPhase::Probe;
+        } else {
+            self.cancel_restart(format_args!(
+                "{key}: agent restart probe queue is unavailable"
+            ));
+        }
+    }
+
+    fn restart_probe(&self, key: &str, generation: u64) -> Option<u64> {
+        let restart = self.restart.as_ref()?;
+        let peer = restart.peers.get(key)?;
+        (peer.generation == generation && matches!(peer.phase, RestartPhase::Probe))
+            .then_some(restart.token)
+    }
+
+    fn accept_restart_probe(&mut self, key: &str, file: Option<PathBuf>) {
+        self.restart
+            .as_mut()
+            .unwrap()
+            .peers
+            .get_mut(key)
+            .unwrap()
+            .phase = RestartPhase::Ready(file);
+        self.maybe_commit_restart();
+    }
+
+    fn maybe_commit_restart(&mut self) {
+        let Some(restart) = &self.restart else { return };
+        if Instant::now() >= restart.deadline {
+            self.cancel_restart("idle restart timed out");
+            return;
+        }
+        let check = (|| -> Result<bool> {
+            let mut ready = 0;
+            for s in self.sessions.values().filter(|s| s.child.is_some()) {
+                let (child, owner, _) = s.restart_owner()?;
+                let peer = restart
+                    .peers
+                    .get(&s.key)
+                    .with_context(|| format!("{}: live agent changed", s.key))?;
+                if peer.generation != child.generation || peer.owner != owner.id {
+                    bail!("{}: controller or agent changed", s.key);
+                }
+                if let RestartPhase::Ready(file) = &peer.phase {
+                    if file.as_ref().is_some_and(|path| !path.is_file()) {
+                        bail!("{}: Pi session file no longer exists", s.key);
+                    }
+                    ready += 1;
+                }
+            }
+            Ok(ready == restart.peers.len())
+        })();
+        match check {
+            Ok(false) => return,
+            Err(error) => return self.cancel_restart(error),
+            Ok(true) => {}
+        }
+        let restart = self.restart.take().unwrap();
+        let pid = std::process::id();
+        let mut pending_writes = HashSet::from([restart.requester]);
+        for peer in restart.peers.into_values() {
+            pending_writes.insert(peer.owner);
+            peer.terminal
+                .send(json!({"type":"daemon_restarting","token":restart.token,"pid":pid}));
+        }
+        self.shutdown = true;
+        self.restart_commit = Some(RestartCommit {
+            token: restart.token,
+            pending_writes,
+            deadline: Instant::now() + RESTART_NOTICE_TIMEOUT,
+        });
+        let _ = restart.result.send(Ok(()));
+    }
+
+    fn restart_notice_written(&mut self, id: u64, token: Option<u64>) {
+        if let Some(commit) = self
+            .restart_commit
+            .as_mut()
+            .filter(|c| token.is_none_or(|token| token == c.token))
+        {
+            commit.pending_writes.remove(&id);
+        }
+    }
+
     fn log(&mut self, key: &str, message: &str) {
         self.seq += 1;
         if self.logs.len() == 1024 {
@@ -272,8 +527,7 @@ impl Server {
             s.controller = None;
             s.reconnect_until = None;
             if let Some(c) = &mut s.child {
-                let (dead, _) = oneshot::channel();
-                let _ = std::mem::replace(&mut c.kill, dead).send(());
+                c.stop();
             }
         } else {
             self.sessions.remove(key);
@@ -281,6 +535,37 @@ impl Server {
         self.log(key, "session stopped");
         Ok(())
     }
+}
+
+fn restart_rpc_id(token: u64, generation: u64) -> String {
+    format!("{RESTART_RPC_PREFIX}{token}:{generation}")
+}
+
+fn pi_restart_file(s: &Session, m: &Value) -> Result<Option<PathBuf>> {
+    let data = &m["data"];
+    if m["command"] != "get_state"
+        || m["success"] != true
+        || data["isStreaming"] != false
+        || data["isCompacting"] != false
+        || data["pendingMessageCount"].as_u64() != Some(0)
+    {
+        bail!("{}: Pi did not confirm idle state", s.key);
+    }
+    if data["messageCount"].as_u64() == Some(0) {
+        return Ok(None);
+    }
+    let file = data["sessionFile"]
+        .as_str()
+        .filter(|file| !file.is_empty())
+        .map(|file| Path::new(&s.cwd).join(file))
+        .filter(|file| file.is_file());
+    if file.is_none() {
+        bail!(
+            "{}: Pi history is not saved to an existing session file",
+            s.key
+        );
+    }
+    Ok(file)
 }
 
 fn spawn_child(
@@ -323,7 +608,7 @@ fn spawn_child(
     let mut stdin = proc.stdin.take().unwrap();
     let mut stdout = BufReader::new(proc.stdout.take().unwrap());
     let mut stderr = BufReader::new(proc.stderr.take().unwrap());
-    let (tx, mut rx) = mpsc::channel::<Value>(CHILD_QUEUE);
+    let (tx, mut rx) = mpsc::channel::<ChildInput>(CHILD_QUEUE);
     let (kill, mut stop) = oneshot::channel();
     let restore = op["restoreContext"] == true;
     let shared = shared.clone();
@@ -350,21 +635,50 @@ fn spawn_child(
             pi::run(stdin, &mut stdout, rx, &mut stop, emit).await;
             None
         };
+        let restarting = {
+            let mut state = shared.lock().unwrap();
+            if let Some(c) = state
+                .sessions
+                .get_mut(&key)
+                .and_then(|s| s.child.as_mut())
+                .filter(|c| c.generation == generation)
+            {
+                c.kill.take();
+                state.cancel_restart(format_args!("{key}: agent exited during restart prepare"));
+            }
+            state.restart_commit.is_some()
+        };
         if let Some(pid) = pid {
             unsafe {
                 libc::kill(-(pid as i32), libc::SIGTERM);
             }
         }
-        let code = match tokio::time::timeout(Duration::from_secs(1), proc.wait()).await {
-            Ok(Ok(status)) => status.code(),
-            _ => {
-                if let Some(pid) = pid {
-                    unsafe {
-                        libc::kill(-(pid as i32), libc::SIGKILL);
+        let code = if restarting {
+            // Hold the lock and socket path until Pi exits. No forced fallback on restart.
+            match proc.wait().await {
+                Ok(status) => status.code(),
+                Err(err) => {
+                    eprintln!("pimuxd: could not confirm agent exit for {key}: {err}");
+                    return;
+                }
+            }
+        } else {
+            match tokio::time::timeout(Duration::from_secs(1), proc.wait()).await {
+                Ok(Ok(status)) => status.code(),
+                _ => {
+                    if let Some(pid) = pid {
+                        unsafe {
+                            libc::kill(-(pid as i32), libc::SIGKILL);
+                        }
+                    }
+                    match proc.wait().await {
+                        Ok(_) => None,
+                        Err(err) => {
+                            eprintln!("pimuxd: could not confirm agent exit for {key}: {err}");
+                            return;
+                        }
                     }
                 }
-                let _ = proc.wait().await;
-                None
             }
         };
         stderr_task.abort();
@@ -401,13 +715,15 @@ fn spawn_child(
                 s.operation = false;
                 s.held_work = false;
                 s.permissions.clear();
-                for mut msg in s.archived() {
-                    if msg["type"] == "acpStatus" {
-                        if let Some(failure) = &failure {
-                            msg["error"] = json!(failure.to_string());
+                if !s.journal_failed {
+                    for mut msg in s.archived() {
+                        if msg["type"] == "acpStatus" {
+                            if let Some(failure) = &failure {
+                                msg["error"] = json!(failure.to_string());
+                            }
                         }
+                        s.publish(msg, false);
                     }
-                    s.publish(msg, false);
                 }
             }
             st.log(&key, "agent process exited");
@@ -415,13 +731,26 @@ fn spawn_child(
     });
     Ok(Child {
         tx,
-        kill,
+        kill: Some(kill),
         generation,
     })
 }
 
 fn on_output(shared: &Shared, key: &str, generation: u64, m: Value) {
     let mut state = shared.lock().unwrap();
+    let probe = state.restart_probe(key, generation);
+    if m["type"] == "pimuxRestartChanged"
+        && state.restart.as_ref().is_some_and(|r| {
+            m["token"].as_u64() == Some(r.token)
+                && r.peers.get(key).is_some_and(|p| p.generation == generation)
+                && state.sessions.get(key).is_some_and(|s| s.pi.is_none())
+        })
+    {
+        state.cancel_restart(format_args!(
+            "{key}: ACP session changed after the restart checkpoint"
+        ));
+        return;
+    }
     let Server {
         sessions, journal, ..
     } = &mut *state;
@@ -436,29 +765,78 @@ fn on_output(shared: &Shared, key: &str, generation: u64, m: Value) {
     }
     s.last_activity = now();
     if let Some(pi) = &mut s.pi {
-        let private = pi.private_output(&m);
+        if pi.private_output(&m) {
+            if probe.is_some_and(|token| m["id"] == restart_rpc_id(token, generation)) {
+                pi.output(&m, true);
+                match pi_restart_file(s, &m) {
+                    Ok(file) => state.accept_restart_probe(key, file),
+                    Err(error) => state.cancel_restart(error),
+                }
+            }
+            return;
+        }
         let out = pi.output(&m, s.controller.is_some());
         for item in out {
             s.send(item);
         }
-        if !private {
-            let private_to_controller = matches!(
-                m["type"].as_str(),
-                Some("response" | "extension_ui_request")
-            );
-            s.publish(m, private_to_controller);
+        let starts_work = matches!(
+            string(&m, "type"),
+            "agent_start"
+                | "compaction_start"
+                | "auto_compaction_start"
+                | "auto_retry_start"
+                | "message_start"
+                | "queue_update"
+        ) || (m["type"] == "extension_ui_request"
+            && matches!(
+                string(&m, "method"),
+                "select" | "confirm" | "input" | "editor"
+            ));
+        let private_to_controller =
+            matches!(string(&m, "type"), "response" | "extension_ui_request");
+        let owner = s.controller_id();
+        s.publish(m, private_to_controller);
+        if starts_work || s.controller_id() != owner {
+            state.cancel_restart(format_args!(
+                "{key}: Pi work or controller changed during restart prepare"
+            ));
         }
         return;
     }
     match string(&m, "type") {
+        "pimuxRestartChanged" => return,
+        "pimuxRestartFence" => {
+            if probe.is_some_and(|token| m["token"].as_u64() == Some(token)) {
+                let checkpoint = &m["checkpoint"];
+                if checkpoint["busy"] != false
+                    || !checkpoint["agentSessionId"].is_string()
+                    || s.restart_owner().is_err()
+                {
+                    state.cancel_restart(format_args!(
+                        "{key}: ACP worker did not confirm idle state"
+                    ));
+                    return;
+                }
+                let saved = s.acp_checkpoint(checkpoint);
+                match journal.save(key, &saved) {
+                    Ok(()) => {
+                        s.checkpoint = saved;
+                        state.accept_restart_probe(key, None);
+                    }
+                    Err(err) => state.cancel_restart(format_args!(
+                        "{key}: could not save ACP restart checkpoint: {err}"
+                    )),
+                }
+            }
+            return;
+        }
         "pimuxCheckpoint" => {
-            let saved = json!({"key":key,"cwd":s.cwd,"startedAt":s.started,"title":m["title"],"agentSessionId":m["agentSessionId"],
-                "messages":m["messages"],"busy":m["busy"],"acpBackend":s.acp_backend});
+            let saved = s.acp_checkpoint(&m);
             if let Err(err) = journal.save(key, &saved) {
                 eprintln!("pimuxd: checkpoint failed for {key}: {err}");
                 s.journal_failed = true;
-                if let Some(c) = s.child.take() {
-                    let _ = c.kill.send(());
+                if let Some(c) = &mut s.child {
+                    c.stop();
                 }
                 s.failed = true;
                 s.busy = false;
@@ -467,6 +845,7 @@ fn on_output(shared: &Shared, key: &str, generation: u64, m: Value) {
                 for msg in s.archived() {
                     s.publish(msg, false);
                 }
+                state.cancel_restart(format_args!("{key}: could not save ACP checkpoint"));
             } else {
                 s.checkpoint = saved;
             }
@@ -489,7 +868,13 @@ fn on_output(shared: &Shared, key: &str, generation: u64, m: Value) {
         }
     }
     let permission = m["type"] == "permission" || m["type"] == "permissionClosed";
+    let owner = s.controller_id();
     s.publish(m, permission);
+    if s.active() || s.failed || s.controller_id() != owner {
+        state.cancel_restart(format_args!(
+            "{key}: ACP work or controller changed during restart prepare"
+        ));
+    }
 }
 
 fn attach(
@@ -542,10 +927,17 @@ fn attach(
     if !observe {
         let can_reveal = op["canReveal"] == true;
         // A restored VS Code tab can attach before the window claims the reconnect request.
-        if can_reveal && s.reconnect_until.is_some_and(|until| Instant::now() < until) {
+        if can_reveal
+            && s.reconnect_until
+                .is_some_and(|until| Instant::now() < until)
+        {
             tx.try_send(json!({"type":"daemon_reveal"}))?;
         }
-        s.controller = Some(Controller { id, can_reveal });
+        s.controller = Some(Controller {
+            id,
+            can_reveal,
+            can_prepare_restart: op["canPrepareRestart"] == true,
+        });
         s.reconnect_until = None;
         s.detached = None;
         s.held_work = false;
@@ -616,10 +1008,54 @@ async fn connection(shared: Shared, sock: UnixStream, id: u64) -> Result<()> {
     line.clear();
     let kind = string(&op, "op");
     let key = string(&op, "key");
+    if kind == "restart_idle" {
+        let attempt = shared.lock().unwrap().begin_restart(&op["pid"], id);
+        let result = match attempt {
+            Ok((token, mut done)) => match tokio::time::timeout(RESTART_TIMEOUT, &mut done).await {
+                Ok(result) => {
+                    result.unwrap_or_else(|_| Err(anyhow::anyhow!("idle restart was cancelled")))
+                }
+                Err(_) => {
+                    {
+                        let mut state = shared.lock().unwrap();
+                        if state.restart.as_ref().is_some_and(|r| r.token == token) {
+                            state.cancel_restart("idle restart timed out");
+                        }
+                    }
+                    done.await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("idle restart was cancelled")))
+                }
+            },
+            Err(error) => Err(error),
+        };
+        let response = match result {
+            Ok(()) => json!({"ok":true}),
+            Err(error) => json!({"ok":false,"error":error.to_string()}),
+        };
+        let written = write.write_all(format!("{response}\n").as_bytes()).await;
+        shared.lock().unwrap().restart_notice_written(id, None);
+        return Ok(written?);
+    }
     let (tx, mut rx) = mpsc::channel::<Value>(QUEUE);
     let (disconnect, mut stopped) = oneshot::channel();
     let result: Result<String> = (|| {
         let mut state = shared.lock().unwrap();
+        if (state.restart.is_some() || state.restart_commit.is_some())
+            && matches!(
+                kind,
+                "open"
+                    | "pi_attach"
+                    | "acp_open"
+                    | "acp_attach"
+                    | "acp_observe"
+                    | "observe"
+                    | "stop"
+                    | "kill"
+                    | "shutdown"
+            )
+        {
+            bail!("{RESTART_IN_PROGRESS}");
+        }
         if state.shutdown
             && matches!(
                 kind,
@@ -635,7 +1071,9 @@ async fn connection(shared: Shared, sock: UnixStream, id: u64) -> Result<()> {
                 Ok(key)
             }
             "pi_attach" => {
-                let s = state.sessions.get(key)
+                let s = state
+                    .sessions
+                    .get(key)
                     .filter(|s| s.pi.is_some())
                     .context("Pi session not found")?;
                 if s.controller.is_some() {
@@ -667,11 +1105,17 @@ async fn connection(shared: Shared, sock: UnixStream, id: u64) -> Result<()> {
                     "list" | "hello" => {
                         let mut answer = json!({"protocol":PROTOCOL,"minProtocol":PROTOCOL,"version":env!("CARGO_PKG_VERSION"),
                             "pid":std::process::id(),"sessions":state.sessions.values().map(Session::list).collect::<Vec<_>>(),
-                            "finished":state.finished,"canNavigate":true});
+                            "finished":state.finished,"canNavigate":true,"canRestartIdle":true});
                         if let ("list", Some(cwds)) = (kind, op["reconnectCwds"].as_array()) {
-                            let cwds = cwds.iter().filter_map(Value::as_str).filter_map(normalize_cwd).collect();
+                            let cwds = cwds
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .filter_map(normalize_cwd)
+                                .collect();
                             let now = Instant::now();
-                            let reconnect: Vec<_> = state.sessions.values_mut()
+                            let reconnect: Vec<_> = state
+                                .sessions
+                                .values_mut()
                                 .filter_map(|s| s.take_reconnect(&cwds, now))
                                 .collect();
                             if !reconnect.is_empty() {
@@ -681,7 +1125,10 @@ async fn connection(shared: Shared, sock: UnixStream, id: u64) -> Result<()> {
                         answer
                     }
                     "reveal" => {
-                        let status = state.sessions.get_mut(key).map_or("unavailable", |s| s.reveal(op["reconnect"] == true));
+                        let status = state
+                            .sessions
+                            .get_mut(key)
+                            .map_or("unavailable", |s| s.reveal(op["reconnect"] == true));
                         json!({"status":status})
                     }
                     "inspect" => {
@@ -694,8 +1141,7 @@ async fn connection(shared: Shared, sock: UnixStream, id: u64) -> Result<()> {
                     "stop" => {
                         let s = state.sessions.get_mut(key).context("session not found")?;
                         if let Some(c) = &mut s.child {
-                            let (dead, _) = oneshot::channel();
-                            let _ = std::mem::replace(&mut c.kill, dead).send(());
+                            c.stop();
                         }
                         json!({"ok":true})
                     }
@@ -748,6 +1194,14 @@ async fn connection(shared: Shared, sock: UnixStream, id: u64) -> Result<()> {
     let writer = async {
         while let Some(m) = rx.recv().await {
             write.write_all(format!("{m}\n").as_bytes()).await?;
+            if m["type"] == "daemon_restarting" {
+                if let Some(token) = m["token"].as_u64() {
+                    shared
+                        .lock()
+                        .unwrap()
+                        .restart_notice_written(id, Some(token));
+                }
+            }
         }
         Ok::<(), io::Error>(())
     };
@@ -759,12 +1213,23 @@ async fn connection(shared: Shared, sock: UnixStream, id: u64) -> Result<()> {
                 if !input(&shared, &key, id, &m) {
                     break;
                 }
+            } else {
+                let mut state = shared.lock().unwrap();
+                if state.sessions.get(&key).and_then(Session::controller_id) == Some(id) {
+                    state.cancel_restart(format_args!("{key}: owner input during restart prepare"));
+                }
             }
         }
         Ok::<(), io::Error>(())
     };
     tokio::select! { _=writer=>{}, _=receive=>{}, _=&mut stopped=>{} }
     let mut state = shared.lock().unwrap();
+    state.restart_notice_written(id, None);
+    if state.sessions.get(&key).and_then(Session::controller_id) == Some(id) {
+        state.cancel_restart(format_args!(
+            "{key}: controller disconnected during restart prepare"
+        ));
+    }
     if let Some(s) = state.sessions.get_mut(&key) {
         s.clients.remove(&id);
         if s.controller_id() == Some(id) {
@@ -785,15 +1250,41 @@ async fn connection(shared: Shared, sock: UnixStream, id: u64) -> Result<()> {
 fn input(shared: &Shared, key: &str, id: u64, m: &Value) -> bool {
     let mut state = shared.lock().unwrap();
     if state.shutdown {
-        return false;
+        // Keep the writer alive to flush daemon_restarting.
+        return state.restart_commit.is_some();
     }
-    let Some(s) = state.sessions.get_mut(key) else {
+    let Some(s) = state.sessions.get(key) else {
         return false;
     };
     if s.controller_id() != Some(id) {
         return s.clients.contains_key(&id);
     }
-    match string(m, "type") {
+    let kind = string(m, "type");
+    if kind == "daemon_restart_vote" {
+        state.restart_vote(key, id, m);
+        return true;
+    }
+    let preparing = state.restart.is_some();
+    if preparing {
+        state.cancel_restart(format_args!("{key}: owner input during restart prepare"));
+    }
+    let s = state.sessions.get_mut(key).unwrap();
+    if preparing && kind == "acp_relaunch" {
+        s.publish(json!({"type":"error","message":RESTART_IN_PROGRESS}), true);
+        return true;
+    }
+    if s.pi.is_some()
+        && m["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with(RESTART_RPC_PREFIX))
+    {
+        s.publish(
+            json!({"type":"error","message":"This RPC id is reserved for the daemon."}),
+            true,
+        );
+        return true;
+    }
+    match kind {
         "daemon_kill" | "acp_close" => {
             let _ = state.remove(key);
             return false;
@@ -848,6 +1339,9 @@ fn input(shared: &Shared, key: &str, id: u64, m: &Value) -> bool {
         if !s.send(record) {
             s.publish(json!({"type":"error","message":"Agent input is unavailable or its queue is full."}),true);
             break;
+        }
+        if let Some(pi) = &mut s.pi {
+            pi.record_input(m);
         }
     }
     true
@@ -910,6 +1404,8 @@ pub async fn serve(dir: PathBuf) -> Result<()> {
         logs: VecDeque::new(),
         finished: Vec::new(),
         shutdown: false,
+        restart: None,
+        restart_commit: None,
     }));
     let gate = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -926,7 +1422,10 @@ pub async fn serve(dir: PathBuf) -> Result<()> {
             _=tokio::signal::ctrl_c()=>break,
             _=tick.tick()=>{
                 let mut s=shared.lock().unwrap();
-                if s.shutdown {break;}
+                if s.shutdown {
+                    if s.restart_commit.as_ref().is_none_or(|c| c.pending_writes.is_empty() || Instant::now() >= c.deadline) { break; }
+                    continue;
+                }
                 s.finished.retain(|f|now().saturating_sub(f["finishedAt"].as_u64().unwrap_or(0))<259_200_000);
                 let instant = Instant::now();
                 for session in s.sessions.values_mut() {
@@ -936,39 +1435,32 @@ pub async fn serve(dir: PathBuf) -> Result<()> {
                     if session.controller.is_none() && !session.busy && !session.operation && session.permissions.is_empty()
                         && !session.pi.as_ref().is_some_and(|p| p.busy() || p.waiting() > 0) && session.child.is_some() &&
                         session.detached.is_some_and(|t|now().saturating_sub(t.max(session.last_activity))>=if session.pi.is_some(){60_000}else{IDLE_MS}) {
-                        if let Some(child)=&mut session.child { let (dead,_)=oneshot::channel(); let _=std::mem::replace(&mut child.kill,dead).send(()); }
+                        if let Some(child)=&mut session.child { child.stop(); }
                     }
                 }
             }
         }
     }
     drop(socket);
-    fs::remove_file(&path)?;
-    let mut stopped = Vec::new();
     {
         let mut state = shared.lock().unwrap();
+        state.cancel_restart("daemon is stopping");
+        state.shutdown = true;
         for s in state.sessions.values_mut() {
             if let Some(c) = &mut s.child {
-                let (dead, _) = oneshot::channel();
-                stopped.push(std::mem::replace(&mut c.kill, dead));
+                c.stop();
             }
         }
     }
-    for stop in stopped {
-        let _ = stop.send(());
-    }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while tokio::time::Instant::now() < deadline {
-        if shared
-            .lock()
-            .unwrap()
-            .sessions
-            .values()
-            .all(|s| s.child.is_none())
-        {
-            break;
-        }
+    while shared
+        .lock()
+        .unwrap()
+        .sessions
+        .values()
+        .any(|s| s.child.is_some())
+    {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    fs::remove_file(&path)?;
     Ok(())
 }

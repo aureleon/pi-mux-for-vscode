@@ -470,6 +470,10 @@ impl Session {
         self.busy
     }
 
+    pub(super) fn can_prepare_restart(&self) -> bool {
+        self.can_operate() && !self.title_pending
+    }
+
     pub(super) fn start_turn(&mut self, text: &str, images: &[Value]) -> Vec<Value> {
         if !self.can_operate() {
             return vec![

@@ -218,7 +218,8 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
         const latest = await daemonList();
         const reason = latest?.pid !== list.pid ? "The daemon changed. Open Agent Sessions again."
           : latest.sessions.some((s) => s.busy || s.waiting) ? "Wait for active sessions and pending approvals before restarting."
-          : "Close idle chats before restarting this daemon. It cannot restart while they are open.";
+          : latest.canRestartIdle ? "The daemon did not confirm an idle restart. Try again."
+          : "Close idle chats to update this older daemon. It cannot drain them safely.";
         void vscode.window.showWarningMessage(reason);
       }
     } catch (err) {

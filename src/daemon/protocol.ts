@@ -3,7 +3,7 @@ import * as path from "node:path";
 import type { AcpBackend } from "../acp/config";
 
 /** Version of the records between the extension and the daemon. A daemon with another version is not used. */
-export const PROTOCOL = 6;
+export const PROTOCOL = 7;
 export const PREVIOUS_PROTOCOL = 4;
 export const LEGACY_PROTOCOL = 3;
 
@@ -33,16 +33,17 @@ export type DaemonOp =
   | {
     op: "open"; command: string; args: string[]; cwd: string; env: Record<string, string | undefined>; policy: DialogPolicy;
     /** Take the session from the client that has it (the user opened it here). Without it, such an open is refused. */
-    takeover?: boolean; canReveal?: boolean;
+    takeover?: boolean; canReveal?: boolean; canPrepareRestart?: boolean;
   }
-  | { op: "pi_attach"; key: string; policy: DialogPolicy; canReveal?: boolean }
-  | { op: "acp_open"; key: string; command: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv; acpBackend?: AcpBackend; canReveal?: boolean }
-  | { op: "acp_attach"; key: string; canReveal?: boolean }
+  | { op: "pi_attach"; key: string; policy: DialogPolicy; canReveal?: boolean; canPrepareRestart?: boolean }
+  | { op: "acp_open"; key: string; command: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv; acpBackend?: AcpBackend; canReveal?: boolean; canPrepareRestart?: boolean }
+  | { op: "acp_attach"; key: string; canReveal?: boolean; canPrepareRestart?: boolean }
   | { op: "list"; reconnectCwds?: string[] }
   | { op: "reveal"; key: string; reconnect?: boolean }
   | { op: "kill" | "stop"; key: string }
   | { op: "ack"; files: string[] }
   | { op: "shutdown" }
+  | { op: "restart_idle"; pid: number }
   /** Stop all sessions and exit, so that a daemon of a newer build can start. */
   | { op: "retire" };
 
@@ -100,9 +101,17 @@ export interface DaemonList {
   sessions: DaemonSession[];
   finished: DaemonFinished[];
   canNavigate?: boolean;
+  canRestartIdle?: boolean;
   /** Detached sessions requested for this window. The daemon returns each request once. */
   reconnect?: DaemonSession[];
 }
+
+export type DaemonRestartNotice =
+  | { type: "daemon_prepare_restart"; token: number }
+  | { type: "daemon_cancel_restart"; token: number }
+  | { type: "daemon_restarting"; token: number; pid: number };
+
+export const DAEMON_RESTART_MESSAGE = "The daemon is restarting. Try again in a moment.";
 
 export interface DaemonRevealResult {
   status: "revealed" | "queued" | "unavailable";

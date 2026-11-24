@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "pimuxd"
-version = "0.5.3"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "libc",

@@ -1,4 +1,7 @@
-use crate::{agent::Launch, jsonl::record};
+use crate::{
+    agent::{ChildInput, Launch},
+    jsonl::record,
+};
 use serde_json::Value;
 use tokio::{
     io::{AsyncBufRead, AsyncWriteExt},
@@ -13,12 +16,12 @@ pub(crate) fn command(launch: &Launch) -> Command {
 pub(crate) async fn run(
     mut stdin: ChildStdin,
     stdout: &mut (impl AsyncBufRead + Unpin),
-    mut input: mpsc::Receiver<Value>,
+    mut input: mpsc::Receiver<ChildInput>,
     stop: &mut oneshot::Receiver<()>,
     mut emit: impl FnMut(Value),
 ) {
     let writer = tokio::spawn(async move {
-        while let Some(rec) = input.recv().await {
+        while let Some(ChildInput::Record(rec)) = input.recv().await {
             if stdin
                 .write_all(format!("{rec}\n").as_bytes())
                 .await
