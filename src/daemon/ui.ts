@@ -286,25 +286,38 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
     if (acpActive) qp.title = "Agent Sessions · ACP permissions always wait for approval";
     for (const [, rows] of folders) rows.sort((a, b) => Number(b.waiting) - Number(a.waiting)
       || (a.profile ?? "").localeCompare(b.profile ?? ""));
-    qp.matchOnDescription = true;
-    qp.items = [
-      ...folders.flatMap(([folder, rows], index): Item[] => [
-        // VS Code puts a separator's label beside the first result. Give the path its own row.
-        ...(index ? [separator("")] : []),
-        ...(folder === current ? [] : [{ label: folder }]),
-        ...rows.map((row) => row.item),
-      ]),
-      ...(folders.length ? [] : [separator("Sessions"), { label: "$(blank) No sessions to show" }]),
-      separator("Settings"),
+    const footer: Item[] = [separator("Settings"),
       ...SETTINGS.filter((st) => !acpActive || st.key !== "detachedDialogs").map((st): Item => ({
         label: `$(gear) ${st.label}`,
         description: st.values.find((v) => v.value === valueOf(st))?.label ?? valueOf(st),
         setting: st,
       })),
     ];
-    qp.placeholder = "Select a session to show it, or a setting to change it";
-    const first = qp.items.find((row) => row.s || row.show || row.setting);
-    if (first) qp.activeItems = [first];
+    const showItems = (value: string) => {
+      const query = value.trim().toLowerCase();
+      qp.items = [
+        ...folders.flatMap(([folder, rows], index): Item[] => {
+          // Let VS Code match titles and descriptions. Keep all rows for a path match.
+          const pathMatch = !!query && folder.toLowerCase().includes(query);
+          return [
+            ...(index ? [separator("")] : []),
+            // VS Code puts a separator's label beside the first result. Give the path its own row.
+            ...(folder === current ? [] : [{ label: folder }]),
+            ...rows.map(({ item }) => pathMatch ? { ...item, alwaysShow: true } : item),
+          ];
+        }),
+        ...(folders.length ? [] : [separator("Sessions"), { label: "$(blank) No sessions to show" }]),
+        ...footer,
+      ];
+      if (!query) {
+        const first = qp.items.find((row) => row.s || row.show || row.setting);
+        if (first) qp.activeItems = [first];
+      }
+    };
+    qp.matchOnDescription = true;
+    qp.placeholder = "Search sessions, workspaces, or settings";
+    showItems("");
+    qp.onDidChangeValue(showItems);
     qp.onDidTriggerItemButton(async (e) => {
       const s = e.item.s;
       if (!s) return;
