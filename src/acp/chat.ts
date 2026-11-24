@@ -36,6 +36,7 @@ export class AcpChat implements vscode.Disposable {
 
   get isEmptySession(): boolean { return !this.used && !this.hasWork && !this.operation; }
   get sessionTitle(): string { return this.title; }
+  get waiting(): number { return this.permissions.size; }
   get backendName(): string | undefined { return this.backend?.name ?? this.profile?.name; }
   /** Match the local tab to its daemon record without using a Pi session file. */
   get attachedDaemonKey(): string | undefined { return this.attached ? this.daemonKey : undefined; }
@@ -49,7 +50,7 @@ export class AcpChat implements vscode.Disposable {
     private profile?: AcpProfile,
     private backend?: AcpBackend,
     private readonly newChat?: (backend: "pi" | "acp", name?: string) => void,
-    private readonly reveal?: () => void,
+    private readonly windowEvents?: { reveal(): void; statusChanged(): void },
   ) {
     this.listeners = [
       webview.onDidReceiveMessage((m) => {
@@ -244,13 +245,13 @@ export class AcpChat implements vscode.Disposable {
       if (!vscode.workspace.isTrusted) throw new Error("Trust this workspace before starting an ACP agent.");
       const existingKey = this.daemonKey ?? this.daemon?.key;
       if (existingKey && this.daemon) {
-        await this.connect(this.daemon.script, { op: "acp_attach", key: existingKey, canReveal: !!this.reveal });
+        await this.connect(this.daemon.script, { op: "acp_attach", key: existingKey, canReveal: !!this.windowEvents });
         return;
       }
       const launch = await this.agentConfig();
       if (this.disposed) return;
       if (this.daemon) {
-        await this.connect(this.daemon.script, { op: "acp_open", key: this.newKey, ...launch, cwd: this.cwd, canReveal: !!this.reveal });
+        await this.connect(this.daemon.script, { op: "acp_open", key: this.newKey, ...launch, cwd: this.cwd, canReveal: !!this.windowEvents });
       } else {
         this.local = new AcpSession({ cwd: this.cwd, post: (msg) => this.receive(msg), log: (text) => this.output.appendLine(text) });
         await this.local.start(launch.command, launch.args, launch.env);
@@ -292,7 +293,7 @@ export class AcpChat implements vscode.Disposable {
         this.fail(m.message);
         sock.destroy();
       } else if (m.type === "daemon_reveal") {
-        if (this.attached) this.reveal?.();
+        if (this.attached) this.windowEvents?.reveal();
       } else if (this.attached) this.receive(m);
     }));
     sock.write(JSON.stringify(op) + "\n");
@@ -340,6 +341,7 @@ export class AcpChat implements vscode.Disposable {
       case "permission":
         if (!this.permissions.has(m.id)) {
           this.permissions.set(m.id, { request: m.request });
+          this.windowEvents?.statusChanged();
           permissionQueue = permissionQueue.then(() => this.showPermission(m.id)).catch((e) => {
             this.output.appendLine(`[acp] could not show permission request: ${String(e)}`);
           });
@@ -347,7 +349,7 @@ export class AcpChat implements vscode.Disposable {
         break;
       case "permissionClosed": {
         const pending = this.permissions.get(m.id);
-        this.permissions.delete(m.id);
+        if (this.permissions.delete(m.id)) this.windowEvents?.statusChanged();
         pending?.token?.cancel();
         break;
       }
@@ -381,7 +383,10 @@ export class AcpChat implements vscode.Disposable {
 
   private dismissPermissions() {
     for (const pending of this.permissions.values()) pending.token?.cancel();
-    this.permissions.clear();
+    if (this.permissions.size) {
+      this.permissions.clear();
+      this.windowEvents?.statusChanged();
+    }
   }
 
   /** Closing an ACP tab explicitly stops it. Window teardown only detaches. */

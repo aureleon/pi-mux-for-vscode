@@ -833,12 +833,13 @@ export class PiController implements vscode.Disposable {
     PiController.updateSharedStatus();
   }
 
-  /** Sessions that work, in all chats. */
-  private static working(): { chat: PiController; s: Session; background: boolean }[] {
+  /** Sessions that work or wait for an answer, in all chats. */
+  private static working(): { chat: PiController; s: Session; background: boolean; busy: boolean }[] {
     return [...PiController.all].flatMap((chat) =>
       [chat.active, ...chat.background]
-        .filter((s): s is Session => !!s && chat.isBusy(s))
-        .map((s) => ({ chat, s, background: s !== chat.active })));
+        .filter((s): s is Session => !!s && s.pi.running)
+        .map((s) => ({ chat, s, background: s !== chat.active, busy: chat.isBusy(s) }))
+        .filter(({ s, busy }) => busy || s.dialogs.size > 0));
   }
 
   private static updateSharedStatus() {
@@ -858,10 +859,13 @@ export class PiController implements vscode.Disposable {
   }
 
   /** The sessions that work in this window, for the status bar item and its list. */
-  static running(): { title: string; cwd: string; where: string; file?: string; show(): void }[] {
+  static running() {
     return PiController.working().map((b) => ({
       title: b.chat.titleOf(b.s),
       cwd: b.s.pi.cwd,
+      busy: b.busy,
+      waiting: b.s.dialogs.size,
+      daemonBacked: b.s.pi.daemonBacked,
       where: b.background ? `${b.chat.host.kind} · in the background` : b.chat.host.kind,
       file: PiController.fileOf(b.s),
       show: () => {
@@ -1446,6 +1450,12 @@ export class PiController implements vscode.Disposable {
     const shown = s === this.active;
     if (DIALOG_METHODS.has(e.method)) {
       s.dialogs.set(e.id, e);
+      PiController.updateSharedStatus();
+      if (typeof e.timeout === "number") setTimeout(() => {
+        if (s.dialogs.get(e.id) !== e) return;
+        s.dialogs.delete(e.id);
+        if (s.pi.running) PiController.updateSharedStatus();
+      }, e.timeout + 500).unref();
       if (!shown) {
         vscode.window.showInformationMessage(`Pi: "${this.titleOf(s)}" is waiting for your answer.`, "Open").then((pick) => {
           if (pick !== "Open" || !this.background.has(s)) return;
@@ -1565,7 +1575,7 @@ export class PiController implements vscode.Disposable {
           await this.abort();
           break;
         case "uiResponse":
-          this.active?.dialogs.delete(m.response?.id);
+          if (this.active?.dialogs.delete(m.response?.id)) PiController.updateSharedStatus();
           this.pi?.write({ type: "extension_ui_response", ...m.response });
           break;
         case "builtin":

@@ -60,7 +60,7 @@ function webviewOptions(extUri: vscode.Uri): vscode.WebviewOptions {
 }
 
 function acpSessionRow(chat: AcpChat, where: string, show: () => void): AcpSessionRow {
-  return { title: chat.sessionTitle, cwd: chat.cwd, profile: chat.backendName, busy: chat.hasWork, key: chat.attachedDaemonKey, where, show };
+  return { title: chat.sessionTitle, cwd: chat.cwd, profile: chat.backendName, busy: chat.hasWork, waiting: chat.waiting, key: chat.attachedDaemonKey, where, show };
 }
 
 // ------------------------------------------------------------------ sidebar tiles
@@ -209,7 +209,10 @@ class SidebarTiles implements vscode.Disposable {
         this.sendLanes(tile);
         this.updateBadge();
         renderAgentSessions?.();
-      }, daemonOptions(this.context), profile, undefined, undefined, () => revealSessionWindow(() => this.revealAcpTab(key)));
+      }, daemonOptions(this.context), profile, undefined, undefined, {
+        reveal: () => revealSessionWindow(() => this.revealAcpTab(key)),
+        statusChanged: () => renderAgentSessions?.(),
+      });
       const replacedPi = emptyPi && !this.activeLanes.has(tile) && pi.c.emptySessionKey === emptyPi ? emptyPi : undefined;
       this.acpChats.set(key, { c, inbox, tile, title: "New session", replacedPi });
       this.selectLane(tile, key, !!replacedPi);
@@ -649,9 +652,12 @@ async function openAcpPanel(context: vscode.ExtensionContext, detached?: DaemonS
   }, detached ? { ...daemonOptions(context, true)!, key: detached.key } : daemonOptions(context), profile, detached?.acpBackend, (backend, name) => {
     if (backend === "pi") openPanel(context);
     else void openAcpPanel(context, undefined, name);
-  }, () => revealSessionWindow(() => {
-    if (acpPanels.has(chat)) panel.reveal();
-  }));
+  }, {
+    reveal: () => revealSessionWindow(() => {
+      if (acpPanels.has(chat)) panel.reveal();
+    }),
+    statusChanged: () => renderAgentSessions?.(),
+  });
   acpPanels.set(chat, panel);
   activeAcp = chat;
   panel.onDidChangeViewState(() => { if (panel.active) activeAcp = chat; });

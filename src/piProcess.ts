@@ -42,6 +42,8 @@ export class PiProcess extends EventEmitter {
     super();
   }
 
+  get daemonBacked(): boolean { return !!this.daemon; }
+
   get running(): boolean {
     if (this.daemon) return this.alive;
     return !!this.proc && this.proc.exitCode === null && !this.proc.killed;

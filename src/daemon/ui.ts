@@ -46,12 +46,18 @@ interface LocalSessionRow {
   title: string;
   cwd: string;
   where: string;
+  busy: boolean;
+  waiting: number;
   show(): void;
+}
+
+interface PiSessionRow extends LocalSessionRow {
+  file?: string;
+  daemonBacked: boolean;
 }
 
 export interface AcpSessionRow extends LocalSessionRow {
   profile?: string;
-  busy: boolean;
   key?: string;
 }
 
@@ -60,7 +66,7 @@ export interface DaemonUiHost {
   cwd(): string;
   isAcpActive(): boolean;
   /** The Pi sessions that work in this window. */
-  running(): LocalSessionRow[];
+  running(): PiSessionRow[];
   /** Include idle ACP tabs so a stale daemon record cannot count them as busy. */
   acpSessions(): AcpSessionRow[];
   /** The session files that the processes of this window have open. */
@@ -104,23 +110,26 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
 
   /** Draw the item from the sessions of this window and the last list of the daemon. */
   const render = () => {
-    const acp = host.acpSessions();
+    const pi = host.running(), acp = host.acpSessions();
     const localKeys = new Set(acp.map((s) => s.key));
-    const working = host.running().length + acp.filter((s) => s.busy).length
-      + known.filter((s) => s.backend === "acp" && s.attached && s.busy && !localKeys.has(s.key)).length;
-    const detached = known.filter((s) => !s.attached);
-    const waiting = detached.filter((s) => s.waiting).length;
-    const on = !!daemonOptions(context);
-    // The logo alone; a spinner beside it while a session works.
-    const parts = [working ? "$(loading~spin)" + (working > 1 ? ` ${working}` : "") : "", detached.length ? `${detached.length} detached` : ""].filter(Boolean);
+    const localFiles = host.files();
+    const other = known.filter((s) => s.backend === "acp" ? !localKeys.has(s.key)
+      : !(s.attached && s.file && localFiles.has(path.resolve(s.file))));
+    const working = [...pi, ...acp].filter((s) => s.busy).length
+      + other.filter((s) => s.attached && s.busy && (s.backend === "acp" || s.file)).length;
+    const detached = known.filter((s) => !s.attached).length;
+    // For a daemon-backed Pi chat without a file, only the daemon can identify its record.
+    const waiting = [...other, ...acp, ...pi.filter((s) => !s.daemonBacked || !!s.file)].reduce((n, s) => n + s.waiting, 0);
+    const parts = [waiting ? `$(question) ${waiting}` : "", working ? `$(loading~spin)${working > 1 ? ` ${working}` : ""}` : "",
+      detached ? `${detached} detached` : ""].filter(Boolean);
     item.text = ["$(server-process)", parts.join(" · ")].filter(Boolean).join(" ");
     item.name = "Agent Sessions";
-    item.accessibilityInformation = { label: `Agent sessions${working ? `, ${working} working` : ""}${detached.length ? `, ${detached.length} detached` : ""}` };
+    const counts = [waiting ? `${waiting} waiting for an answer` : "", working ? `${working} working` : "", detached ? `${detached} detached` : ""].filter(Boolean);
+    item.accessibilityInformation = { label: ["Agent sessions", ...counts].join(", ") };
     item.backgroundColor = waiting ? new vscode.ThemeColor("statusBarItem.warningBackground") : undefined;
     item.tooltip = [
-      working ? `Agents are working… (${working} session${working === 1 ? "" : "s"})` : "",
-      detached.length ? `${detached.length} detached session${detached.length === 1 ? "" : "s"}${waiting ? ` (${waiting} wait for your answer)` : ""}.` : "",
-      on ? "Sessions keep working when VS Code closes or disconnects." : "Sessions stop when VS Code closes or disconnects.",
+      ...counts,
+      daemonOptions(context) ? "Sessions keep working when VS Code closes or disconnects." : "Sessions stop when VS Code closes or disconnects.",
       "Click to show the sessions and the settings.",
     ].filter(Boolean).join("\n");
     item.show();
@@ -251,36 +260,39 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
     });
     const separator = (label: string): Item => ({ label, kind: vscode.QuickPickItemKind.Separator });
     const localItem = (r: LocalSessionRow, profile?: string): Item => ({
-      label: `$(loading~spin) ${r.title}`, description: `${backendLabel(profile)} · working · ${r.where}`, show: r.show,
+      label: `${r.waiting ? "$(question)" : "$(loading~spin)"} ${r.title}`,
+      description: `${backendLabel(profile)} · ${r.waiting ? "waits for your answer" : "working"} · ${r.where}`, show: r.show,
     });
-    const workspaces = new Map<string, { profile?: string; item: Item }[]>();
-    const add = (cwd: string, item: Item, profile?: string) => {
+    const workspaces = new Map<string, { waiting: boolean; profile?: string; item: Item }[]>();
+    const add = (cwd: string, item: Item, waiting: number, profile?: string) => {
       const folder = path.resolve(cwd);
       let rows = workspaces.get(folder);
       if (!rows) workspaces.set(folder, rows = []);
-      rows.push({ profile, item });
+      rows.push({ waiting: waiting > 0, profile, item });
     };
-    for (const row of running) add(row.cwd, localItem(row));
-    for (const row of localAcp) if (row.busy) {
+    for (const row of running) add(row.cwd, localItem(row), row.waiting);
+    for (const row of localAcp) if (row.busy || row.waiting) {
       const profile = row.profile || "ACP";
-      add(row.cwd, localItem(row, profile), profile);
+      add(row.cwd, localItem(row, profile), row.waiting, profile);
     }
     // Detached sessions come before sessions in other windows for the same backend.
     for (const s of sessions.sort((a, b) => Number(a.attached) - Number(b.attached))) {
       const profile = s.backend === "acp" ? s.acpBackend?.name || "ACP" : undefined;
-      add(s.cwd, toItem(s, profile), profile);
+      add(s.cwd, toItem(s, profile), s.waiting, profile);
     }
     const current = path.resolve(host.cwd());
     const folders = [...workspaces].sort(([a], [b]) => Number(b === current) - Number(a === current) || a.localeCompare(b));
     const acpActive = host.isAcpActive();
     if (acpActive) qp.title = "Agent Sessions · ACP permissions always wait for approval";
+    for (const [, rows] of folders) rows.sort((a, b) => Number(b.waiting) - Number(a.waiting)
+      || (a.profile ?? "").localeCompare(b.profile ?? ""));
     qp.matchOnDescription = true;
     qp.items = [
       ...folders.flatMap(([folder, rows], index): Item[] => [
         // VS Code puts a separator's label beside the first result. Give the path its own row.
         ...(index ? [separator("")] : []),
         ...(folder === current ? [] : [{ label: folder }]),
-        ...rows.sort((a, b) => (a.profile ?? "").localeCompare(b.profile ?? "")).map((row) => row.item),
+        ...rows.map((row) => row.item),
       ]),
       ...(folders.length ? [] : [separator("Sessions"), { label: "$(blank) No sessions to show" }]),
       separator("Settings"),
