@@ -28,13 +28,36 @@ const MAX_SESSIONS: usize = 64;
 const MAX_CONNECTIONS: usize = 128;
 const QUEUE: usize = 256;
 const CHILD_QUEUE: usize = 8;
+const MAX_PI_REQUESTS: usize = 64;
 const IDLE_MS: u64 = 15 * 60 * 1000;
 const RECONNECT_TTL: Duration = Duration::from_secs(60);
 const RESTART_TIMEOUT: Duration = Duration::from_secs(2);
 const RESTART_NOTICE_TIMEOUT: Duration = Duration::from_secs(1);
 const RESTART_IN_PROGRESS: &str = "daemon restart in progress. Try again shortly.";
 
-type Tx = mpsc::Sender<Value>;
+enum ClientOutput {
+    Record(Value),
+    PiReply(String, tokio::sync::OwnedSemaphorePermit),
+}
+impl From<Value> for ClientOutput {
+    fn from(value: Value) -> Self {
+        Self::Record(value)
+    }
+}
+impl ClientOutput {
+    async fn write(self, writer: &mut (impl AsyncWriteExt + Unpin)) -> io::Result<()> {
+        match self {
+            Self::Record(value) => writer.write_all(format!("{value}\n").as_bytes()).await,
+            Self::PiReply(line, _permit) => writer.write_all(line.as_bytes()).await,
+        }
+    }
+}
+struct PendingPiRpc {
+    owner: u64,
+    id: Value,
+    command: String,
+}
+type Tx = mpsc::Sender<ClientOutput>;
 type Shared = Arc<Mutex<Server>>;
 
 fn now() -> u64 {
@@ -105,6 +128,8 @@ impl Child {
 struct Viewer {
     tx: Tx,
     _disconnect: oneshot::Sender<()>,
+    // A slow window must not queue many full transcript snapshots.
+    pi_reply_slots: Arc<tokio::sync::Semaphore>,
 }
 struct Controller {
     id: u64,
@@ -135,6 +160,8 @@ struct Session {
     acp_ready: bool,
     forgotten: bool,
     spare: bool,
+    pi_requests: HashMap<String, PendingPiRpc>,
+    pi_response_uncertain: bool,
 }
 impl Session {
     fn new(key: String, cwd: String, pi: Option<PiSession>) -> Self {
@@ -162,6 +189,8 @@ impl Session {
             acp_ready: false,
             forgotten: false,
             spare: false,
+            pi_requests: HashMap::new(),
+            pi_response_uncertain: false,
         }
     }
     fn active(&self) -> bool {
@@ -195,7 +224,7 @@ impl Session {
     fn reveal(&mut self, reconnect: bool) -> &'static str {
         if !self.forgotten {
             if let Some(tx) = self.reveal_target() {
-                if tx.try_send(json!({"type":"daemon_reveal"})).is_ok() {
+                if tx.try_send(json!({"type":"daemon_reveal"}).into()).is_ok() {
                     return "revealed";
                 }
             } else if reconnect && self.controller.is_none() && self.detached.is_some() {
@@ -236,7 +265,7 @@ impl Session {
         if self.forgotten || self.failed || self.journal_error.is_some() || child.kill.is_none() {
             bail!("{}: agent is stopping or failed", self.key);
         }
-        if self.active() || self.pi.as_ref().is_some_and(PiSession::has_restart_work) {
+        if self.active() || self.pi_response_uncertain || self.pi.as_ref().is_some_and(PiSession::has_restart_work) {
             bail!(
                 "{}: agent has active, waiting, or unconfirmed work",
                 self.key
@@ -263,10 +292,23 @@ impl Session {
     fn publish(&mut self, m: Value, controller_only: bool) {
         let controller = self.controller_id();
         self.clients.retain(|&id, viewer| {
-            (controller_only && Some(id) != controller) || viewer.tx.try_send(m.clone()).is_ok()
+            (controller_only && Some(id) != controller) || viewer.tx.try_send(m.clone().into()).is_ok()
         });
+        self.detach_missing_owner(controller);
+    }
+    fn reply_to(&mut self, owner: u64, reply: ClientOutput) {
+        if self.controller_id() != Some(owner) {
+            return;
+        }
+        if self.clients.get(&owner).is_some_and(|v| v.tx.try_send(reply).is_err()) {
+            self.clients.remove(&owner);
+            self.detach_missing_owner(Some(owner));
+        }
+    }
+    fn detach_missing_owner(&mut self, controller: Option<u64>) {
         if controller.is_some_and(|id| !self.clients.contains_key(&id)) {
             self.controller = None;
+            self.pi_requests.clear();
             self.detached = Some(now());
             self.detached_work = self.active();
             if let Some(pi) = &mut self.pi {
@@ -302,7 +344,7 @@ struct RestartPeer {
     owner: u64,
     generation: u64,
     phase: RestartPhase,
-    terminal: mpsc::OwnedPermit<Value>,
+    terminal: mpsc::OwnedPermit<ClientOutput>,
 }
 struct Restart {
     token: u64,
@@ -375,7 +417,7 @@ impl Server {
             result,
         });
         for permit in prepare {
-            permit.send(json!({"type":"daemon_prepare_restart","token":token}));
+            permit.send(json!({"type":"daemon_prepare_restart","token":token}).into());
         }
         self.maybe_commit_restart();
         Ok((token, done))
@@ -385,7 +427,7 @@ impl Server {
         if let Some(restart) = self.restart.take() {
             for peer in restart.peers.into_values() {
                 peer.terminal
-                    .send(json!({"type":"daemon_cancel_restart","token":restart.token}));
+                    .send(json!({"type":"daemon_cancel_restart","token":restart.token}).into());
             }
             let _ = restart.result.send(Err(anyhow::anyhow!("{error}")));
         }
@@ -494,7 +536,7 @@ impl Server {
         for peer in restart.peers.into_values() {
             pending_writes.insert(peer.owner);
             peer.terminal
-                .send(json!({"type":"daemon_restarting","token":restart.token,"pid":pid}));
+                .send(json!({"type":"daemon_restarting","token":restart.token,"pid":pid}).into());
         }
         self.shutdown = true;
         self.restart_commit = Some(RestartCommit {
@@ -637,7 +679,7 @@ fn spawn_child(
             .await
             .err()
         } else {
-            pi::run(stdin, &mut stdout, rx, &mut stop, emit).await;
+            pi::run(stdin, &mut stdout, rx, &mut stop, |m| on_pi_output(&shared, &key, generation, m)).await;
             None
         };
         let restarting = {
@@ -744,7 +786,73 @@ fn spawn_child(
     })
 }
 
-fn on_output(shared: &Shared, key: &str, generation: u64, m: Value) {
+fn pi_rpc_error(id: Value, command: &str, error: &str) -> ClientOutput {
+    json!({"type":"response","id":id,"command":command,"success":false,"error":error}).into()
+}
+
+fn on_pi_output(shared: &Shared, key: &str, generation: u64, output: pi::Output<'_>) {
+    if let pi::Output::Record(record) = output {
+        on_output(shared, key, generation, record);
+        return;
+    }
+    let mut state = shared.lock().unwrap();
+    let Some(s) = state.sessions.get_mut(key).filter(|s| {
+        !s.forgotten && s.child.as_ref().is_some_and(|c| c.generation == generation)
+    }) else { return };
+    s.last_activity = now();
+    let owner = s.controller_id();
+    match output {
+        pi::Output::Reply(reply) => {
+            let Some(req) = reply.id.as_deref().and_then(|id| s.pi_requests.remove(id)) else { return };
+            if s.controller_id() != Some(req.owner) { return; }
+            if req.command != reply.command {
+                s.pi_response_uncertain = true;
+                s.reply_to(req.owner, pi_rpc_error(req.id, &req.command, "Pi replied to a different request."));
+            } else if let Some(permit) = s.clients.get(&req.owner)
+                .and_then(|viewer| viewer.pi_reply_slots.clone().try_acquire_owned().ok())
+            {
+                let mut line = json!({"type":"response","id":req.id,"command":reply.command,"success":true}).to_string();
+                if let Some(data) = reply.data {
+                    line.pop();
+                    line.push_str(",\"data\":");
+                    line.push_str(data.get());
+                    line.push('}');
+                }
+                line.push('\n');
+                s.reply_to(req.owner, ClientOutput::PiReply(line, permit));
+            } else {
+                s.reply_to(req.owner, pi_rpc_error(req.id, &req.command, "Too many Pi replies are waiting to be delivered. Try again."));
+            }
+        }
+        pi::Output::Unreadable { id, oversized } => {
+            let reason = if oversized { "Pi's reply exceeds the 32 MiB limit." } else { "Could not read Pi's reply." };
+            if let Some(req) = id.as_deref().and_then(|id| s.pi_requests.remove(id)) {
+                // Leave unconfirmed prompt preflight in place. A transport error isn't a Pi rejection.
+                s.reply_to(req.owner, pi_rpc_error(req.id, &req.command, reason));
+            } else if id.as_deref().is_some_and(|id| id.starts_with(RESTART_RPC_PREFIX)) {
+                state.cancel_restart(reason);
+                return;
+            } else if id.is_none() {
+                // This may have been a state event, not a response. There is no
+                // reliable way to identify which pending request lost its reply.
+                s.pi_response_uncertain = true;
+                let pending = std::mem::take(&mut s.pi_requests);
+                for req in pending.into_values() {
+                    s.reply_to(req.owner, pi_rpc_error(req.id, &req.command, reason));
+                }
+                state.log(key, reason);
+                state.cancel_restart(reason);
+                return;
+            }
+        }
+        pi::Output::Record(_) => unreachable!(),
+    }
+    if s.controller_id() != owner || s.pi_response_uncertain {
+        state.cancel_restart(format_args!("{key}: Pi reply or controller changed during restart prepare"));
+    }
+}
+
+fn on_output(shared: &Shared, key: &str, generation: u64, mut m: Value) {
     let mut state = shared.lock().unwrap();
     let probe = state.restart_probe(key, generation);
     if m["type"] == "pimuxRestartChanged"
@@ -783,6 +891,13 @@ fn on_output(shared: &Shared, key: &str, generation: u64, m: Value) {
             }
             return;
         }
+        // An abandoned state snapshot may predate the current owner's state.
+        // Still inspect abandoned prompt acknowledgments to settle preflight.
+        if m["type"] == "response" && m["command"] == "get_state"
+            && !m["id"].as_str().is_some_and(|id| s.pi_requests.contains_key(id))
+        {
+            return;
+        }
         let out = pi.output(&m, s.controller.is_some());
         for item in out {
             s.send(item);
@@ -800,11 +915,23 @@ fn on_output(shared: &Shared, key: &str, generation: u64, m: Value) {
                 string(&m, "method"),
                 "select" | "confirm" | "input" | "editor"
             ));
-        let private_to_controller =
-            matches!(string(&m, "type"), "response" | "extension_ui_request");
         let owner = s.controller_id();
-        s.publish(m, private_to_controller);
-        if starts_work || s.controller_id() != owner {
+        if m["type"] == "response" {
+            if let Some(req) = m["id"].as_str().and_then(|id| s.pi_requests.remove(id)) {
+                let reply = if m["command"] == req.command && m["success"].is_boolean() {
+                    m["id"] = req.id;
+                    m.into()
+                } else {
+                    s.pi_response_uncertain = true;
+                    pi_rpc_error(req.id, &req.command, "Could not read Pi's reply.")
+                };
+                s.reply_to(req.owner, reply);
+            }
+        } else {
+            let private_to_controller = m["type"] == "extension_ui_request";
+            s.publish(m, private_to_controller);
+        }
+        if starts_work || s.controller_id() != owner || s.pi_response_uncertain {
             state.cancel_restart(format_args!(
                 "{key}: Pi work or controller changed during restart prepare"
             ));
@@ -906,26 +1033,27 @@ fn attach(
         if op["takeover"] != true || s.pi.is_none() {
             bail!("session already has a controller");
         }
+        s.pi_requests.clear();
         if let Some(old) = s.controller.take().and_then(|c| s.clients.remove(&c.id)) {
             let _ = old.tx.try_send(
-                json!({"type":"daemon_exit","error":"This session moved to another window."}),
+                json!({"type":"daemon_exit","error":"This session moved to another window."}).into(),
             );
         }
     }
     let detached_ms = s.detached.map(|since| now().saturating_sub(since));
     if s.pi.is_none() {
         tx.try_send(
-            json!({"type":"acp_attached","key":key,"readOnly":observe,"acpBackend":s.acp_backend}),
+            json!({"type":"acp_attached","key":key,"readOnly":observe,"acpBackend":s.acp_backend}).into(),
         )?;
         if s.child.is_none() {
             for m in s.archived() {
-                tx.try_send(m)?;
+                tx.try_send(m.into())?;
             }
         } else {
             s.send(json!({"type":"ready"}));
         }
     } else if observe {
-        tx.try_send(json!({"type":"daemon_observing","session":s.list()}))?;
+        tx.try_send(json!({"type":"daemon_observing","session":s.list()}).into())?;
     } else if takeover || detached_ms.is_some() {
         s.spare = false;
         for m in
@@ -933,7 +1061,7 @@ fn attach(
                 .unwrap()
                 .attach(op["policy"].as_str(), detached_ms.unwrap_or_default())
         {
-            tx.try_send(m)?;
+            tx.try_send(m.into())?;
         }
     }
     if !observe {
@@ -943,7 +1071,7 @@ fn attach(
             && s.reconnect_until
                 .is_some_and(|until| Instant::now() < until)
         {
-            tx.try_send(json!({"type":"daemon_reveal"}))?;
+            tx.try_send(json!({"type":"daemon_reveal"}).into())?;
         }
         s.controller = Some(Controller {
             id,
@@ -960,6 +1088,7 @@ fn attach(
         Viewer {
             tx,
             _disconnect: disconnect,
+            pi_reply_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         },
     );
     state.log(
@@ -1050,7 +1179,7 @@ async fn connection(shared: Shared, sock: UnixStream, id: u64) -> Result<()> {
         shared.lock().unwrap().restart_notice_written(id, None);
         return Ok(written?);
     }
-    let (tx, mut rx) = mpsc::channel::<Value>(QUEUE);
+    let (tx, mut rx) = mpsc::channel::<ClientOutput>(QUEUE);
     let (disconnect, mut stopped) = oneshot::channel();
     let result: Result<String> = (|| {
         let mut state = shared.lock().unwrap();
@@ -1179,7 +1308,7 @@ async fn connection(shared: Shared, sock: UnixStream, id: u64) -> Result<()> {
                     }
                     _ => bail!("unknown operation"),
                 };
-                tx.try_send(answer)?;
+                tx.try_send(answer.into())?;
                 Ok(String::new())
             }
         }
@@ -1207,20 +1336,19 @@ async fn connection(shared: Shared, sock: UnixStream, id: u64) -> Result<()> {
     drop(tx);
     if key.is_empty() {
         if let Some(msg) = rx.recv().await {
-            write.write_all(format!("{msg}\n").as_bytes()).await?;
+            msg.write(&mut write).await?;
         }
         return Ok(());
     }
     let writer = async {
         while let Some(m) = rx.recv().await {
-            write.write_all(format!("{m}\n").as_bytes()).await?;
-            if m["type"] == "daemon_restarting" {
-                if let Some(token) = m["token"].as_u64() {
-                    shared
-                        .lock()
-                        .unwrap()
-                        .restart_notice_written(id, Some(token));
-                }
+            let token = match &m {
+                ClientOutput::Record(value) if value["type"] == "daemon_restarting" => value["token"].as_u64(),
+                _ => None,
+            };
+            m.write(&mut write).await?;
+            if let Some(token) = token {
+                shared.lock().unwrap().restart_notice_written(id, Some(token));
             }
         }
         Ok::<(), io::Error>(())
@@ -1254,6 +1382,7 @@ async fn connection(shared: Shared, sock: UnixStream, id: u64) -> Result<()> {
         s.clients.remove(&id);
         if s.controller_id() == Some(id) {
             s.controller = None;
+            s.pi_requests.clear();
             s.detached = Some(now());
             s.detached_work = s.active();
             if let Some(pi) = &mut s.pi {
@@ -1357,6 +1486,25 @@ fn input(shared: &Shared, key: &str, id: u64, m: &Value) -> bool {
         }
         _ => {}
     }
+    if s.pi.is_some() && kind != "extension_ui_response" {
+        if s.pi_requests.len() >= MAX_PI_REQUESTS {
+            s.reply_to(id, pi_rpc_error(m["id"].clone(), kind, "Too many Pi requests are pending. Try again."));
+            return true;
+        }
+        state.seq += 1;
+        let wire_id = format!("{}{}", pi::RPC_PREFIX, state.seq);
+        let s = state.sessions.get_mut(key).unwrap();
+        let mut record = m.clone();
+        record["id"] = json!(wire_id);
+        let preflight = json!({"type":kind,"id":wire_id});
+        if s.send(record) {
+            s.pi.as_mut().unwrap().record_input(&preflight);
+            s.pi_requests.insert(wire_id, PendingPiRpc { owner: id, id: m["id"].clone(), command: kind.to_owned() });
+        } else {
+            s.reply_to(id, pi_rpc_error(m["id"].clone(), kind, "Pi could not accept the request. Try again."));
+        }
+        return true;
+    }
     let records = if let Some(pi) = &mut s.pi {
         pi.client(m)
     } else {
@@ -1370,9 +1518,6 @@ fn input(shared: &Shared, key: &str, id: u64, m: &Value) -> bool {
                 s.publish(json!({"type":"error","message":"The agent could not accept the request. Try again."}), true);
             }
             break;
-        }
-        if let Some(pi) = &mut s.pi {
-            pi.record_input(m);
         }
     }
     true

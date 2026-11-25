@@ -3,7 +3,7 @@ import * as path from "node:path";
 import type { AcpBackend } from "../acp/config";
 
 /** Version of the records between the extension and the daemon. A daemon with another version is not used. */
-export const PROTOCOL = 8;
+export const PROTOCOL = 9;
 export const PREVIOUS_PROTOCOL = 4;
 export const LEGACY_PROTOCOL = 3;
 

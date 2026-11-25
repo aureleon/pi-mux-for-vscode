@@ -11,6 +11,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const script = fileURLToPath(import.meta.url);
+const treeDepth = 1024;
+const treeSessionId = "tree-smoke";
+const maxLine = 32 * 1024 * 1024;
 if (process.argv[2] === "pi") {
   const [, , , mode, file] = process.argv;
   const emit = (m) => console.log(JSON.stringify(m));
@@ -28,6 +31,8 @@ if (process.argv[2] === "pi") {
       }, 1250);
     });
   }
+  let treeRequests = 0;
+  let replyToOldOwner;
   createInterface({ input: process.stdin }).on("line", (line) => {
     const m = JSON.parse(line);
     const reply = (data) => emit({ type: "response", id: m.id, command: m.type, success: true, data });
@@ -37,10 +42,41 @@ if (process.argv[2] === "pi") {
       setTimeout(() => reply({ disposition: "handled" }), 500);
       return;
     }
+    if (m.type === "get_tree") {
+      assert.equal(mode, "trees");
+      switch (++treeRequests) {
+        case 1: {
+          let children = [];
+          for (let i = treeDepth - 1; i >= 0; i--) {
+            children = [{ entry: { type: "message", id: `entry-${i}`, parentId: i ? `entry-${i - 1}` : null,
+              message: { role: "user", content: `Message ${i}` } }, children }];
+          }
+          reply({ tree: children, leafId: `entry-${treeDepth - 1}` });
+          break;
+        }
+        case 2:
+          replyToOldOwner = () => reply({ tree: [], leafId: "old-owner" });
+          emit({ type: "test_tree_pending" });
+          break;
+        case 3:
+          // Keep the first reply pending until the next owner reuses the client id.
+          replyToOldOwner();
+          reply({ tree: [], leafId: "new-owner" });
+          break;
+        case 4:
+          // The text alone fills the byte limit, so the JSONL record exceeds it.
+          reply({ tree: [{ entry: { type: "message", id: "large", parentId: null,
+            message: { role: "user", content: "x".repeat(maxLine) } }, children: [] }], leafId: "large" });
+          break;
+        default: throw new Error(`Unexpected tree request: ${treeRequests}`);
+      }
+      return;
+    }
     assert.equal(m.type, "get_state");
     if (m.id?.startsWith("pimuxd-restart:")) appendFileSync("pi-probes", `${process.pid} ${m.id}\n`);
     reply({ pid: process.pid, isStreaming: false, isCompacting: false, pendingMessageCount: mode === "queued" ? 1 : 0,
-      messageCount: ["fileless", "--session"].includes(mode) ? 1 : 0, sessionFile: file });
+      messageCount: ["fileless", "--session"].includes(mode) ? 1 : 0,
+      sessionFile: mode === "trees" ? undefined : file, sessionId: mode === "trees" ? treeSessionId : undefined });
   });
 } else if (process.argv[2] === "agent") {
   const emit = (message) => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
@@ -107,7 +143,8 @@ if (process.argv[2] === "pi") {
           if (match) return match;
           await delay(20);
         }
-        throw new Error(`Timed out: ${JSON.stringify(messages)}`);
+        const tail = messages.slice(-10).map(({ type, id, command }) => ({ type, id, command }));
+        throw new Error(`Timed out after ${messages.length} records. Last records: ${JSON.stringify(tail)}`);
       },
     };
   }
@@ -120,7 +157,7 @@ if (process.argv[2] === "pi") {
     for (let i = 0; i < 100; i++) {
       try {
         const hello = await call({ op: "hello" });
-        assert.equal(hello.protocol, 8);
+        assert.equal(hello.protocol, 9);
         assert.equal(hello.canNavigate, true);
         assert.equal(hello.canMarkSpare, true);
         assert.equal(hello.canRestartIdle, true);
@@ -191,6 +228,57 @@ if (process.argv[2] === "pi") {
     assert.equal((await list({ reconnectCwds: [cwd] })).reconnect, undefined);
     assert.equal((await call({ op: "kill", key })).ok, true);
     await waitGone(key);
+  }
+  async function checkPiTrees() {
+    const launch = { op: "open", command: resolve("pi-mock"), env, cwd,
+      args: [process.execPath, script, "pi", "trees", `--session-id=${treeSessionId}`] };
+    const owner = await dial(launch);
+    let next;
+    const response = (peer, id) => peer.until((m) => m.type === "response" && m.id === id);
+    try {
+      owner.send({ type: "get_state", id: "before-tree" });
+      const pid = (await response(owner, "before-tree")).data.pid;
+      assert(Number.isInteger(pid));
+      const [{ key }] = (await list()).sessions;
+      owner.send({ type: "get_tree", id: "deep" });
+      const deep = await response(owner, "deep");
+      assert.equal(deep.command, "get_tree");
+      assert.equal(deep.success, true);
+      assert.equal(deep.data.leafId, `entry-${treeDepth - 1}`);
+      let nodes = deep.data.tree;
+      for (let i = 0; i < treeDepth; i++) {
+        assert.equal(nodes?.length, 1, `Tree node ${i} is missing or has siblings`);
+        assert.equal(nodes[0].entry?.id, `entry-${i}`);
+        nodes = nodes[0].children;
+      }
+      assert.equal(nodes?.length, 0);
+
+      owner.send({ type: "get_tree", id: "reused" });
+      await owner.until((m) => m.type === "test_tree_pending");
+      next = await dial({ ...launch, takeover: true });
+      await next.until((m) => m.type === "daemon_attached");
+      next.send({ type: "get_tree", id: "reused" });
+      const current = await response(next, "reused");
+      assert.equal(current.command, "get_tree");
+      assert.equal(current.success, true);
+      assert.equal(current.data.leafId, "new-owner");
+
+      next.send({ type: "get_tree", id: "oversized" });
+      const oversized = await response(next, "oversized");
+      assert.equal(oversized.command, "get_tree");
+      assert.equal(oversized.success, false);
+      assert.match(oversized.error?.slice(0, 200) ?? "", /32\s*MiB/i);
+      next.send({ type: "get_state", id: "after-tree" });
+      const after = await response(next, "after-tree");
+      assert.equal(after.success, true);
+      assert.equal(after.data.pid, pid);
+      assert.equal(next.messages.filter((m) => m.type === "response" && m.id === "reused").length, 1);
+      assert.equal((await call({ op: "kill", key })).ok, true);
+      await waitGone(key);
+    } finally {
+      owner.sock.destroy();
+      next?.sock.destroy();
+    }
   }
   async function checkPiRestart() {
     const launch = { op: "open", command: resolve("pi-mock"), args: [process.execPath, script, "pi"],
@@ -320,6 +408,7 @@ if (process.argv[2] === "pi") {
   try {
     await start();
     await checkPiAttach();
+    await checkPiTrees();
     await checkPiRestart();
     const controller = await dial({ op: "acp_open", key, ...launch, canReveal: true, canPrepareRestart: true });
     await controller.until(ready);
@@ -440,7 +529,7 @@ if (process.argv[2] === "pi") {
     const exited = once(daemon, "exit");
     assert.equal((await call({ op: "shutdown" })).ok, true);
     await exited;
-    console.log("Native navigation, Pi idle restart and writer fencing, ACP permissions, crash recovery, idle checkpoint, and shutdown passed");
+    console.log("Native navigation, Pi tree replies, idle restart and writer fencing, ACP permissions, crash recovery, idle checkpoint, and shutdown passed");
   } finally {
     if (daemon && daemon.exitCode === null) daemon.kill("SIGTERM");
   }

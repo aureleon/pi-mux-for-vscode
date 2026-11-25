@@ -1,7 +1,7 @@
 use std::io;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
-const MAX_LINE: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_LINE: usize = 32 * 1024 * 1024;
 
 // The caller clears completed records. Keep partial records when select cancels this read.
 pub(crate) async fn record(
