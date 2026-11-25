@@ -367,10 +367,7 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
         }),
         ...(folders.length ? [] : [{ label: "No sessions to show" }]),
       ];
-      if (!query) {
-        const first = qp.items.find((row) => row.s || row.show);
-        if (first) qp.activeItems = [first];
-      }
+      if (!query) qp.activeItems = [];
     };
     qp.matchOnDescription = true;
     qp.placeholder = "Search sessions or workspaces";
@@ -399,6 +396,8 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
     });
     qp.onDidHide(() => qp.dispose());
     qp.show();
+    // Clear the default focus VS Code gives the first result on show.
+    qp.activeItems = [];
   };
 
   const timer = setInterval(refresh, 10_000);
