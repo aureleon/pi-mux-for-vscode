@@ -517,13 +517,14 @@ export function mountChat(frame: HTMLElement, vscode: ChatApi, opts: MountOption
   }
   on(frame, "click", (e) => {
     const t = e.target as HTMLElement;
-    const hit = t.closest(".file-link, a[href]") as HTMLElement | null;
-    if (hit && selectedIn(hit)) {
-      e.preventDefault();
-      return;
-    }
-    const link = t.closest(".file-link") as HTMLElement | null;
-    if (link) {
+    const a = t.closest<HTMLAnchorElement>("a[href]");
+    const link = a ?? t.closest<HTMLElement>(".file-link");
+    if (!link) return;
+    // VS Code's window click handler opens anchors even if the default is prevented.
+    e.stopPropagation();
+    e.preventDefault();
+    if (selectedIn(link)) return;
+    if (!a) {
       const raw = link.dataset.path ?? link.textContent ?? "";
       const m = raw.match(/^(.*?)(?::(\d+)(?:-\d+)?)?$/)!;
       post({ type: "openFile", path: m[1], line: m[2] ? Number(m[2]) : undefined });
@@ -532,17 +533,12 @@ export function mountChat(frame: HTMLElement, vscode: ChatApi, opts: MountOption
     // Markdown links: web URLs open in the browser, anything else is treated as a path
     // (relative to the session cwd). Letting the webview follow a relative href resolves it
     // against the webview origin, which is wrong, especially under Remote-SSH.
-    const a = t.closest("a[href]") as HTMLAnchorElement | null;
-    if (a) {
-      e.preventDefault();
-      const href = a.getAttribute("href") ?? "";
-      if (/^[a-z][\w+.-]*:/i.test(href) && !/^file:/i.test(href)) post({ type: "openExternal", url: href });
-      else {
-        let p = decodeURI(href.replace(/^file:\/\//i, "").replace(/#.*$/, ""));
-        const m = p.match(/^(.*?)(?::(\d+)(?:-\d+)?)?$/)!;
-        p = m[1];
-        if (p) post({ type: "openFile", path: p, line: m[2] ? Number(m[2]) : undefined });
-      }
+    const href = a.getAttribute("href") ?? "";
+    if (/^[a-z][\w+.-]*:/i.test(href) && !/^file:/i.test(href)) post({ type: "openExternal", url: href });
+    else {
+      const p = decodeURI(href.replace(/^file:\/\//i, "").replace(/#.*$/, ""));
+      const m = p.match(/^(.*?)(?::(\d+)(?:-\d+)?)?$/)!;
+      if (m[1]) post({ type: "openFile", path: m[1], line: m[2] ? Number(m[2]) : undefined });
     }
   });
 
