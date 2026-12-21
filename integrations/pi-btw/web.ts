@@ -49,6 +49,7 @@ export const btwWeb: WebIntegration = {
       interceptCommand: (name, args) => panel.interceptMain(name, args),
       onMessage(m) {
         if (m?.op === "done") panel.onDone(m.requestId, m.error, m.disposition);
+        else if (m?.op === "pending") panel.setPending(m.list ?? []);
       },
       /** Side-thread notes live in the panel; the main transcript only shows a compact link. */
       renderCustomMessage(msg) {

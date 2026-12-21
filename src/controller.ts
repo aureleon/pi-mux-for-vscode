@@ -899,6 +899,7 @@ export class PiController implements vscode.Disposable {
         waiting: s.dialogs.size,
         daemonBacked: s.pi.daemonBacked,
         file: PiController.fileOf(s),
+        stop: () => chat.stopSession(s),
         show: () => {
           chat.host.reveal();
           if (s !== chat.active && s.pi.running) void chat.showProcess(s);
@@ -908,6 +909,27 @@ export class PiController implements vscode.Disposable {
 
   restart() {
     return this.start(this.state.sessionFile);
+  }
+
+  /**
+   * Stop the process of `s` with all that runs in it (from the Agent Sessions list). A shown
+   * session starts again from its file, so the chat stays usable; a tab stays.
+   */
+  private async stopSession(s: Session) {
+    if (!s.pi.running) return;
+    const shown = s === this.active;
+    if (shown) this.assertNoTerminal();
+    const file = PiController.fileOf(s);
+    s.pi.stop();
+    s.state.isStreaming = false;
+    s.runStartedAt = undefined;
+    s.compactionQueue = undefined;
+    for (const h of this.hooks(s)) h.onExit?.(s.handle);
+    this.background.delete(s);
+    this.warm = this.warm.filter((w) => w !== s);
+    if (this.spare === s) this.spare = undefined;
+    this.updateStatus();
+    if (shown) await this.start(file, undefined, { fresh: !file || !fs.existsSync(file) });
   }
 
   private req<T = any>(cmd: RpcRecord): Promise<T> {
@@ -1037,6 +1059,12 @@ export class PiController implements vscode.Disposable {
     s.ext = activeModules(this.modules, commands);
     s.hiddenWidgets = hiddenWidgets(this.modules, s.ext);
     s.extCommands = new Set((commands ?? []).filter((c) => c.source === "extension").map((c) => String(c.name)));
+    // Statuses that arrived before a module was active (the daemon replays them when a chat attaches).
+    for (const [key, e] of s.ui) {
+      if (!key.startsWith("status:") || !this.hooks(s).some((h) => h.onStatus?.(s.handle, e.statusKey, e.statusText))) continue;
+      s.ui.delete(key);
+      s.hookStatus.set(e.statusKey, e.statusText);
+    }
     for (const key of s.hiddenWidgets) {
       // Outside a snapshot (for example after /reload), also clear a widget the webview shows already.
       if (s.ui.delete(`widget:${key}`) && s === this.active && !s.queue) {

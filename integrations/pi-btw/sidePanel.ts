@@ -15,6 +15,7 @@ import {
   THREAD_ENTRY,
   TITLE,
   type BtwAction,
+  type PendingQuestion,
 } from "./profile";
 
 /**
@@ -27,6 +28,7 @@ import {
  *  - `/btw question` opens the panel and sends the question;
  *  - follow-ups typed in the panel are sent as `/<followUp> text`;
  *  - pi-btw's thread entries fill the thread live and restore it after reloads;
+ *  - questions that pi still works on (`pi.ts`) come back after a reload, and can be stopped;
  *  - Inject, Summarize and Clear are header buttons.
  */
 
@@ -40,6 +42,11 @@ interface Turn {
   pending: boolean;
   error?: string;
   requestId?: number;
+  /** Id of the unfinished question in pi (`pi.ts`), to stop it. */
+  remoteId?: string;
+  /** Added from pi's list after a reload or session switch: this webview did not send it. */
+  restored?: boolean;
+  stopping?: boolean;
   startedAt: number;
   /** The user has opened the panel since this turn arrived (clears the unread badge). */
   seen?: boolean;
@@ -56,6 +63,12 @@ const ICON = {
   trash: `<svg viewBox="0 0 16 16"><path fill="currentColor" d="M10 3h3v1h-1v9.5a1.5 1.5 0 0 1-1.5 1.5h-5A1.5 1.5 0 0 1 4 13.5V4H3V3h3V2a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1zM7 2v1h2V2H7zM5 4v9.5c0 .28.22.5.5.5h5a.5.5 0 0 0 .5-.5V4H5zm1.5 2h1v6h-1V6zm2 0h1v6h-1V6z"/></svg>`,
   close: `<svg viewBox="0 0 16 16"><path fill="currentColor" d="m8 7.3 3.6-3.6.7.7L8.7 8l3.6 3.6-.7.7L8 8.7l-3.6 3.6-.7-.7L7.3 8 3.7 4.4l.7-.7z"/></svg>`,
 };
+
+/** The question without the command flags, as the thread shows it (and as pi-btw saves it). */
+function questionText(text: string): string {
+  const esc = (f: string) => f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return text.replace(new RegExp(`(?:^|\\s)(?:${STRIP_FLAGS.map(esc).join("|")})(?=\\s|$)`, "g"), " ").trim();
+}
 
 export class SidePanel {
   open = false;
@@ -261,7 +274,7 @@ export class SidePanel {
   private queue: { text: string; requestId: number; turn?: Turn }[] = [];
 
   private dispatchNext() {
-    if (this.activeRequest !== undefined) return;
+    if (this.activeRequest !== undefined || this.turns.some((t) => t.restored && t.pending)) return;
     const next = this.queue.shift();
     if (!next) return;
     this.activeRequest = next.requestId;
@@ -278,8 +291,7 @@ export class SidePanel {
     const q = text.trim();
     if (!q) return;
     const requestId = ++this.reqSeq;
-    const esc = (f: string) => f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const shown = q.replace(new RegExp(`(?:^|\\s)(?:${STRIP_FLAGS.map(esc).join("|")})(?=\\s|$)`, "g"), " ").trim();
+    const shown = questionText(q);
     this.send(`/${cmd} ${q}`, requestId, { question: shown, notes: [], pending: true, requestId, startedAt: Date.now() });
     this.nextCmd = this.followCmd;
     this.input.value = "";
@@ -308,7 +320,10 @@ export class SidePanel {
     if (t && t.pending) {
       t.pending = false;
       t.seen = this.open; // a result that lands while the panel is closed is unread
-      if (error) t.error = error;
+      if (t.stopping) {
+        t.error = undefined;
+        t.notes.push("Stopped.");
+      } else if (error) t.error = error;
       else if (!t.answer && !t.notes.length && disposition !== "handled") t.notes.push("The command was sent to the main chat.");
       else if (!t.answer && !t.notes.length) t.notes.push("No side answer was produced.");
     }
@@ -321,9 +336,45 @@ export class SidePanel {
   onNotify(message: string, level: string) {
     if (!this.inflight.size || HIDDEN_NOTICES.test(message)) return;
     const pending = this.turns.find((t) => t.pending && t.requestId === this.activeRequest);
+    if (pending?.stopping) return;
     if (pending && level === "error") pending.error = message;
     else this.setStatus(message, level);
     this.render();
+  }
+
+  // ------------------------------------------------------------ unfinished questions
+
+  /**
+   * The questions that pi works on in the shown session. Those that this webview did not send
+   * (it was reloaded, or showed another session) get a pending turn again.
+   */
+  setPending(list: PendingQuestion[]) {
+    for (const p of list) {
+      const question = questionText(p.text);
+      const known = this.turns.find((t) => t.remoteId === p.id) ??
+        this.turns.find((t) => t.pending && !t.remoteId && t.question === question);
+      if (known) known.remoteId = p.id;
+      else this.turns.push({ question, notes: [], pending: true, restored: true, remoteId: p.id, startedAt: p.startedAt });
+    }
+    const running = new Set(list.map((p) => p.id));
+    for (const t of this.turns) {
+      if (!t.restored || !t.pending || running.has(t.remoteId!)) continue;
+      // Its answer would have arrived first, as a thread entry.
+      t.pending = false;
+      t.seen = this.open;
+      t.notes.push(t.stopping ? "Stopped." : "No side answer was produced.");
+    }
+    this.dispatchNext();
+    this.render();
+    this.onChange();
+    this.tick();
+  }
+
+  private stop(t: Turn) {
+    t.stopping = true;
+    this.api.post({ op: "stop", id: t.remoteId });
+    this.render();
+    this.tick();
   }
 
   // ------------------------------------------------------------ thread entries
@@ -340,7 +391,7 @@ export class SidePanel {
       if (live) this.setStatus("");
     } else if (data.question) {
       const question = String(data.question);
-      const own = this.turns.filter((t) => live && t.pending && t.requestId === this.activeRequest);
+      const own = this.turns.filter((t) => live && t.pending && (t.restored || t.requestId === this.activeRequest));
       const pending = own.find((t) => t.question === question) ?? (live ? own[0] : undefined);
       const turn: Turn = pending ?? { question, notes: [], pending: false, startedAt: data.timestamp ?? Date.now() };
       turn.answer = data.answer;
@@ -546,13 +597,18 @@ export class SidePanel {
       if (t.answer) html += `<div class="md">${md(t.answer)}</div>`;
       for (const n of t.notes) html += `<div class="sp-note">${escapeHtml(n)}</div>`;
       if (t.error) html += `<div class="sp-error">${escapeHtml(t.error)}</div>`;
-      if (t.pending) html += `<div class="sp-pending">${SPINNER} Waiting for a side answer… <span class="sp-pending-time" data-start="${t.startedAt}">0s</span></div>`;
+      if (t.pending) html += `<div class="sp-pending">${SPINNER} ${t.stopping ? "Stopping…" : "Waiting for a side answer…"} <span class="sp-pending-time" data-start="${t.startedAt}">0s</span></div>`;
       if (t.model && !t.pending) {
         const tok = t.usage?.totalTokens ? ` · ${t.usage.totalTokens.toLocaleString()} tokens` : "";
         html += `<div class="sp-meta">${escapeHtml(t.model)}${tok}</div>`;
       }
       a.innerHTML = html;
       this.api.linkify(a);
+      if (t.pending && !t.stopping) {
+        const stop = this.button("Stop", "Stop this side question", () => this.stop(t));
+        stop.className = "link sp-stop";
+        a.querySelector(".sp-pending")!.appendChild(stop);
+      }
       this.body.appendChild(a);
     }
     this.body.scrollTop = this.body.scrollHeight;

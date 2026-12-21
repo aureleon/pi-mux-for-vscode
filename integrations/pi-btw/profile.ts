@@ -83,6 +83,21 @@ export const ACTIONS: BtwAction[] = [
   { label: "Clear", command: "btw:clear", tooltip: "Clear the side thread and start fresh (/btw:clear)", needsTurns: true, icon: "trash", separator: true },
 ];
 
+/** Hidden status key that `pi.ts` reports unfinished side questions in, as `PendingQuestion[]`. */
+export const PENDING_KEY = "vscode:btw";
+/** Command of `pi.ts` that aborts an unfinished side question: its id, or all without an argument. */
+export const STOP_COMMAND = "vscode:btw-stop";
+/** Commands that ask a side question when they have text. */
+export const QUESTION_COMMANDS = Object.keys(COMMANDS);
+
+/** A side question that pi has not answered. */
+export interface PendingQuestion {
+  id: string;
+  /** The text after the command, with its flags. */
+  text: string;
+  startedAt: number;
+}
+
 /** `customType` of one question/answer turn (`pi.appendEntry`). Its data has question, answer, thinking, model, usage. */
 export const THREAD_ENTRY = "btw-thread-entry";
 /** `customType` of the entry that clears the thread. Its data can hold `mode`. */

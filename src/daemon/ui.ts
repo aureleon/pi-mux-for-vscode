@@ -54,6 +54,7 @@ interface LocalSessionRow {
 interface PiSessionRow extends LocalSessionRow {
   file?: string;
   daemonBacked: boolean;
+  stop(): Promise<void>;
 }
 
 export interface AcpSessionRow extends LocalSessionRow {
@@ -296,7 +297,7 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
     // Spares can report a file path before they have a tab or a file on disk.
     const sessions = known.filter((s) => !s.spare && (s.backend === "acp" ? !localKeys.has(s.key) && (!s.attached || !!s.canReveal)
       : s.file ? !(s.attached && mine.has(path.resolve(s.file))) : !s.attached && (s.busy || !!s.waiting)));
-    type Item = vscode.QuickPickItem & { s?: DaemonSession; show?: () => void };
+    type Item = vscode.QuickPickItem & { s?: DaemonSession; show?: () => void; stop?: () => Promise<void> };
     const qp = vscode.window.createQuickPick<Item>();
     const stopButton: vscode.QuickInputButton = { iconPath: new vscode.ThemeIcon("debug-stop"), tooltip: "Stop this session" };
     const forgetButton: vscode.QuickInputButton = { iconPath: new vscode.ThemeIcon("trash"), tooltip: "Remove saved chat" };
@@ -307,9 +308,10 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
       s,
     });
     const separator = (label: string): Item => ({ label, kind: vscode.QuickPickItemKind.Separator });
-    const localItem = (r: LocalSessionRow, profile?: string): Item => ({
+    const localItem = (r: LocalSessionRow & { stop?: () => Promise<void> }, profile?: string): Item => ({
       label: `$(${r.waiting ? "question" : r.busy ? "loading~spin" : "circle-outline"}) ${r.title}`,
-      description: backendLabel(profile), show: r.show,
+      description: backendLabel(profile), show: r.show, stop: r.stop,
+      buttons: r.stop ? [stopButton] : undefined,
     });
     const workspaces = new Map<string, { waiting: boolean; profile?: string; item: Item }[]>();
     const add = (cwd: string, item: Item, waiting: number, profile?: string) => {
@@ -374,7 +376,15 @@ export function initDaemonUi(context: vscode.ExtensionContext, host: DaemonUiHos
     showItems("");
     qp.onDidChangeValue(showItems);
     qp.onDidTriggerItemButton(async (e) => {
-      const s = e.item.s;
+      const { s, stop, label } = e.item;
+      if (stop) {
+        const name = label.replace(/^\$\([^)]*\) /, "");
+        if (await vscode.window.showWarningMessage(`Stop "${name}"?`, { modal: true }, "Stop") !== "Stop") return;
+        qp.hide();
+        await stop().catch((err) => void vscode.window.showErrorMessage(`Could not stop “${name}”. ${err.message ?? err}`));
+        void refresh();
+        return;
+      }
       if (!s) return;
       const forget = e.button === forgetButton;
       const action = forget ? "Remove" : "Stop";

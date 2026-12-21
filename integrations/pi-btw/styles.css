@@ -62,6 +62,7 @@
 .sp-note { color: var(--muted); font-style: italic; margin: 4px 0; }
 .sp-error { color: var(--err); margin: 4px 0; }
 .sp-pending { color: var(--muted); display: flex; gap: 6px; align-items: center; }
+.sp-stop { margin-left: auto; }
 .sp-meta { color: var(--muted); font-size: .8em; margin-top: 6px; }
 .sp-status { flex: none; padding: 0 12px; font-size: .85em; color: var(--muted); }
 .sp-status:empty { display: none; }
